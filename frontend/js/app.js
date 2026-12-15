@@ -26,8 +26,6 @@ let mediaPushConverterId = null;
 
 // Media Pull player ID
 let mediaPullPlayerId = null;
-// Track update sequence number for Media Pull
-let mediaPullUpdateSequence = 0;
 
 // Media Gateway streaming key
 let mediaGatewayStreamKey = null;
@@ -285,6 +283,69 @@ function getAuthHeaders() {
     return header;
 }
 
+// ============================================
+// SHARED HELPERS
+// ============================================
+
+// Escape a value before inserting it into innerHTML
+function escapeHtml(value) {
+    return String(value ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+}
+
+// Remember which region a resource (player / converter) was created in.
+// Agora requires update/delete to use the same region as create.
+function rememberResourceRegion(kind, id, region) {
+    if (id) localStorage.setItem(`${kind}_region_${id}`, region);
+}
+function getResourceRegion(kind, id) {
+    return localStorage.getItem(`${kind}_region_${id}`) || localStorage.getItem("region") || "na";
+}
+function forgetResource(kind, id) {
+    localStorage.removeItem(`${kind}_region_${id}`);
+    localStorage.removeItem(`${kind}_seq_${id}`);
+}
+
+// Per-resource, persisted, strictly increasing update sequence.
+// Survives page reloads so updates aren't silently ignored by Agora.
+function peekSequence(kind, id) {
+    const stored = parseInt(localStorage.getItem(`${kind}_seq_${id}`), 10);
+    return isNaN(stored) ? 0 : stored;
+}
+function commitSequence(kind, id, usedValue) {
+    localStorage.setItem(`${kind}_seq_${id}`, String(usedValue + 1));
+}
+
+// Read a response body as JSON if possible, otherwise text. Empty body -> null.
+async function readResponseBody(response) {
+    const text = await response.text();
+    if (!text || !text.trim()) return null;
+    try {
+        return JSON.parse(text);
+    } catch {
+        return text;
+    }
+}
+
+// Throw a descriptive error for a non-2XX response
+async function ensureOk(response) {
+    if (!response.ok) {
+        const errorText = await response.text();
+        throw new Error(`HTTP ${response.status}: ${errorText}`);
+    }
+}
+
+// Join an RTMP server URL and stream key without producing a double slash
+function joinRtmpUrl(server, key) {
+    const s = (server || "").trim().replace(/\/+$/, "");
+    const k = (key || "").trim().replace(/^\/+/, "");
+    return `${s}/${k}`;
+}
+
 // Proxy function to route API calls through Netlify Functions
 async function proxyFetch(url, options = {}) {
     try {
@@ -361,6 +422,76 @@ document.getElementById("mps-layout-type").addEventListener("change", (e) => {
 // MEDIA PULL
 // ============================================
 
+// Build the Media Pull create body from the form (shared by Start and Copy JSON)
+function buildMediaPullStartBody() {
+    const url = document.getElementById("mp-url").value.trim();
+    const channel = document.getElementById("mp-channel").value.trim();
+    const uidRaw = document.getElementById("mp-uid").value.trim();
+    const token = document.getElementById("mp-token").value.trim();
+    const repeatTime = document.getElementById("mp-repeat-time").value;
+
+    const player = {
+        streamUrl: url,
+        channelName: channel,
+        name: `Player_${Date.now()}`
+    };
+
+    // uid: 0 lets Agora assign a UID; a non-numeric value is sent as a string user account
+    if (uidRaw === "") {
+        player.uid = 0;
+    } else if (/^\d+$/.test(uidRaw)) {
+        player.uid = parseInt(uidRaw, 10);
+    } else {
+        player.account = uidRaw;
+    }
+
+    if (token) player.token = token;
+
+    // repeatTime: optional, default 1; -1 = loop forever; 0 is not allowed
+    if (repeatTime !== "") {
+        const repeatTimeInt = parseInt(repeatTime, 10);
+        if (!isNaN(repeatTimeInt) && repeatTimeInt !== 0) {
+            player.repeatTime = repeatTimeInt;
+        }
+    }
+
+    return { player };
+}
+
+// Build the Media Pull update body. Only fields the user actually changed are sent:
+// streamUrl only if it differs from the URL the player is currently playing.
+function buildMediaPullUpdateBody(playerId) {
+    const url = document.getElementById("mp-url").value.trim();
+    const volume = document.getElementById("mp-volume").value;
+    const seekPosition = document.getElementById("mp-seek").value;
+    const isPause = document.getElementById("mp-pause").checked;
+
+    const player = {};
+    const currentUrl = playerId ? localStorage.getItem(`mediapull_url_${playerId}`) : null;
+    if (url && url !== currentUrl) {
+        player.streamUrl = url;
+    }
+
+    if (volume !== "" && volume !== null) {
+        const volumeInt = parseInt(volume, 10);
+        if (!isNaN(volumeInt) && volumeInt >= 0 && volumeInt <= 200) {
+            player.audioOptions = { volume: volumeInt };
+        }
+    }
+
+    // The checkbox reflects the desired playback state
+    player.isPause = isPause;
+
+    if (seekPosition !== "" && seekPosition !== null) {
+        const seekInt = parseInt(seekPosition, 10);
+        if (!isNaN(seekInt) && seekInt >= 0) {
+            player.seekPosition = seekInt;
+        }
+    }
+
+    return { player };
+}
+
 async function startMediaPull() {
     try {
         validateCredentials();
@@ -368,76 +499,41 @@ async function startMediaPull() {
         showPopup(error.message);
         return;
     }
-    
-    const url = document.getElementById("mp-url").value;
-    const channel = document.getElementById("mp-channel").value;
-    const uid = document.getElementById("mp-uid").value;
-    const token = document.getElementById("mp-token").value;
-    const repeatTime = document.getElementById("mp-repeat-time").value;
-    
-    if (!url || !channel) {
+
+    const body = buildMediaPullStartBody();
+    if (!body.player.streamUrl || !body.player.channelName) {
         showPopup("URL and Channel Name are required");
         return;
     }
-    
+
     const responseEl = document.getElementById("mp-response");
     responseEl.textContent = "Starting Media Pull...";
-    
-    const body = {
-        player: {
-            streamUrl: url,
-            channelName: channel,
-            name: `Player_${Date.now()}`,
-            uid: parseInt(uid) || 666  // UID is required, default to 666
-        }
-    };
-    
-    if (token) body.player.token = token;
-    
-    // Add repeatTime if provided (optional, default is 1)
-    if (repeatTime) {
-        const repeatTimeInt = parseInt(repeatTime);
-        if (repeatTimeInt !== 0) {  // Cannot be 0
-            body.player.repeatTime = repeatTimeInt;
-        }
-    }
-    
+
     try {
         const region = localStorage.getItem("region") || "na";
         const appid = localStorage.getItem("appid") || "";
         const url = `https://api.agora.io/${region}/v1/projects/${appid}/cloud-player/players`;
-        const headers = {
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "Authorization": getAuthHeaders()
-        };
-        
-        // Debug logging
-        console.log("Making request to:", url);
-        console.log("Headers:", headers);
-        console.log("Body:", body);
-        
+
         const response = await proxyFetch(url, {
             method: "POST",
-            headers: headers,
+            headers: {
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "Authorization": getAuthHeaders()
+            },
             body: JSON.stringify(body),
         });
-        
-        console.log("Response status:", response.status);
-        console.log("Response headers:", [...response.headers.entries()]);
-        
-        if (!response.ok) {
-            const errorText = await response.text();
-            console.error("Error response:", errorText);
-            throw new Error(`HTTP ${response.status}: ${errorText}`);
-        }
+
+        await ensureOk(response);
         const result = await response.json();
         responseEl.textContent = JSON.stringify(result, null, 2);
         if (result.player && result.player.id) {
-            mediaPullPlayerId = result.player.id;
-            document.getElementById("mp-player-id").value = result.player.id;
-            // Reset sequence when creating a new player
-            mediaPullUpdateSequence = 0;
+            const id = result.player.id;
+            mediaPullPlayerId = id;
+            document.getElementById("mp-player-id").value = id;
+            forgetResource("mediapull", id);
+            rememberResourceRegion("mediapull", id, region);
+            localStorage.setItem(`mediapull_url_${id}`, body.player.streamUrl);
             showPopup("Media Pull started successfully!");
         } else {
             showPopup(`Error: ${result.message || "Failed to start Media Pull"}`);
@@ -445,7 +541,6 @@ async function startMediaPull() {
     } catch (error) {
         responseEl.textContent = `Error: ${error.message}`;
         showPopup(`Error: ${error.message}`);
-        
     }
 }
 
@@ -456,60 +551,56 @@ async function listMediaPulls() {
         showPopup(error.message);
         return;
     }
-    
+
     const responseEl = document.getElementById("mp-response");
     responseEl.textContent = "Listing Media Pulls...";
-    
+
     try {
         const appid = localStorage.getItem("appid") || "";
-        const url = `https://api.agora.io/v1/projects/${appid}/cloud-player/players`;
-        const headers = {
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "Authorization": getAuthHeaders()
-        };
-        
-        // Debug logging
-        console.log("Making request to:", url);
-        console.log("Headers:", headers);
-        
-        const response = await proxyFetch(url, {
-            method: "GET",
-            headers: headers,
-        });
-        
-        console.log("Response status:", response.status);
-        
-        if (!response.ok) {
-            const errorText = await response.text();
-            console.error("Error response:", errorText);
-            throw new Error(`HTTP ${response.status}: ${errorText}`);
+        const players = [];
+        const pages = [];
+        let pageToken = "";
+        // Follow nextPageToken (bounded to avoid runaway loops)
+        for (let page = 0; page < 20; page++) {
+            const qs = pageToken ? `?pageToken=${encodeURIComponent(pageToken)}` : "";
+            const response = await proxyFetch(`https://api.agora.io/v1/projects/${appid}/cloud-player/players${qs}`, {
+                method: "GET",
+                headers: {
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                    "Authorization": getAuthHeaders()
+                },
+            });
+            await ensureOk(response);
+            const result = await response.json();
+            pages.push(result);
+            if (Array.isArray(result.players)) players.push(...result.players);
+            pageToken = result.nextPageToken;
+            if (!pageToken) break;
         }
-        
-        const result = await response.json();
-        responseEl.textContent = JSON.stringify(result, null, 2);
-        
-        // Display list
+
+        responseEl.textContent = JSON.stringify(pages.length === 1 ? pages[0] : pages, null, 2);
+
         const listEl = document.getElementById("mp-list");
-        if (result.players && result.players.length > 0) {
-            listEl.innerHTML = result.players.map(player => `
+        if (players.length > 0) {
+            listEl.innerHTML = players.map(player => `
                 <div class="modern-panel p-2 mb-2">
                     <div class="flex justify-between items-center">
                         <div>
-                            <p class="font-semibold">Name: ${player.name || 'N/A'}</p>
-                            <p class="text-sm text-gray-400">Channel: ${player.channelName}</p>
-                            <p class="text-sm text-gray-400">Status: ${player.status || 'N/A'}</p>
-                            <p class="text-sm text-gray-400">ID: ${player.id}</p>
+                            <p class="font-semibold">Name: ${escapeHtml(player.name || 'N/A')}</p>
+                            <p class="text-sm text-gray-400">Channel: ${escapeHtml(player.channelName || 'N/A')}</p>
+                            <p class="text-sm text-gray-400">Status: ${escapeHtml(player.status || 'N/A')}</p>
+                            <p class="text-sm text-gray-400">ID: ${escapeHtml(player.id)}</p>
                         </div>
-                        <button onclick="deleteMediaPullById('${player.id}')" class="modern-btn-remove">Delete</button>
+                        <button onclick="deleteMediaPullById('${escapeHtml(player.id)}')" class="modern-btn-remove">Delete</button>
                     </div>
                 </div>
             `).join("");
         } else {
             listEl.innerHTML = '<p class="text-sm text-gray-400">No active Media Pulls</p>';
         }
-        
-        showPopup("Media Pulls listed successfully!");
+
+        showPopup(`Found ${players.length} Media Pull(s)`);
     } catch (error) {
         responseEl.textContent = `Error: ${error.message}`;
         showPopup(`Error: ${error.message}`);
@@ -517,60 +608,31 @@ async function listMediaPulls() {
 }
 
 async function updateMediaPull() {
-    const idInput = document.getElementById("mp-player-id").value;
+    try {
+        validateCredentials();
+    } catch (error) {
+        showPopup(error.message);
+        return;
+    }
+
+    const idInput = document.getElementById("mp-player-id").value.trim();
     if (!idInput) {
         showPopup("Please enter a Player ID in the ID Management section");
         return;
     }
-    
-    const url = document.getElementById("mp-url").value;
-    const volume = document.getElementById("mp-volume").value;
-    const seekPosition = document.getElementById("mp-seek").value;
-    const isPause = document.getElementById("mp-pause").checked;
-    
-    if (!url) {
-        showPopup("Stream URL is required");
-        return;
-    }
-    
+
     const responseEl = document.getElementById("mp-response");
     responseEl.textContent = "Updating Media Pull...";
-    
-    // According to API docs, only these fields can be updated:
-    // streamUrl, audioOptions, isPause, seekPosition
-    // channelName, uid, and token are NOT updatable fields
-    const body = {
-        player: {
-            streamUrl: url
-        }
-    };
-    
-    // Add audioOptions if volume is specified
-    if (volume !== "" && volume !== null) {
-        const volumeInt = parseInt(volume);
-        if (!isNaN(volumeInt) && volumeInt >= 0 && volumeInt <= 200) {
-            body.player.audioOptions = {
-                volume: volumeInt
-            };
-        }
-    }
-    
-    // Add isPause if checkbox is checked (or explicitly set to false)
-    body.player.isPause = isPause;
-    
-    // Add seekPosition if specified
-    if (seekPosition !== "" && seekPosition !== null) {
-        const seekInt = parseInt(seekPosition);
-        if (!isNaN(seekInt) && seekInt >= 0) {
-            body.player.seekPosition = seekInt;
-        }
-    }
-    
+
+    // Only streamUrl, audioOptions.volume, isPause and seekPosition are updatable
+    const body = buildMediaPullUpdateBody(idInput);
+
     try {
-        const region = localStorage.getItem("region") || "na";
+        // Update must go to the region the player was created in
+        const region = getResourceRegion("mediapull", idInput);
         const appid = localStorage.getItem("appid") || "";
-        // Add required sequence query parameter
-        const response = await proxyFetch(`https://api.agora.io/${region}/v1/projects/${appid}/cloud-player/players/${idInput}?sequence=${mediaPullUpdateSequence}`, {
+        const sequence = peekSequence("mediapull", idInput);
+        const response = await proxyFetch(`https://api.agora.io/${region}/v1/projects/${appid}/cloud-player/players/${encodeURIComponent(idInput)}?sequence=${sequence}`, {
             method: "PATCH",
             headers: {
                 "Accept": "application/json",
@@ -579,27 +641,19 @@ async function updateMediaPull() {
             },
             body: JSON.stringify(body),
         });
-        
-        if (!response.ok) {
-            const errorText = await response.text();
-            throw new Error(`HTTP ${response.status}: ${errorText}`);
+
+        await ensureOk(response);
+        commitSequence("mediapull", idInput, sequence);
+        if (body.player.streamUrl) {
+            localStorage.setItem(`mediapull_url_${idInput}`, body.player.streamUrl);
         }
-        
+
         // Response body is empty on success (status 2XX)
-        const responseText = await response.text();
-        if (responseText) {
-            try {
-                const result = JSON.parse(responseText);
-        responseEl.textContent = JSON.stringify(result, null, 2);
-            } catch {
-                responseEl.textContent = responseText;
-            }
-        } else {
-            responseEl.textContent = "Update successful (empty response body)";
-        }
-        
-        // Increment sequence for next update
-        mediaPullUpdateSequence++;
+        const result = await readResponseBody(response);
+        responseEl.textContent = result === null
+            ? `Update successful (sequence ${sequence}, empty response body)`
+            : (typeof result === "string" ? result : JSON.stringify(result, null, 2));
+
         showPopup("Media Pull updated successfully!");
     } catch (error) {
         responseEl.textContent = `Error: ${error.message}`;
@@ -608,24 +662,32 @@ async function updateMediaPull() {
 }
 
 async function deleteMediaPull() {
-    const idInput = document.getElementById("mp-player-id").value;
+    const idInput = document.getElementById("mp-player-id").value.trim();
     if (idInput) {
         await deleteMediaPullById(idInput);
     } else {
         const id = prompt("Enter Media Pull ID to delete:");
         if (!id) return;
-        await deleteMediaPullById(id);
+        await deleteMediaPullById(id.trim());
     }
 }
 
 async function deleteMediaPullById(id) {
+    try {
+        validateCredentials();
+    } catch (error) {
+        showPopup(error.message);
+        return;
+    }
+
     const responseEl = document.getElementById("mp-response");
     responseEl.textContent = "Deleting Media Pull...";
-    
+
     try {
-        const region = localStorage.getItem("region") || "na";
+        // Delete must go to the region the player was created in
+        const region = getResourceRegion("mediapull", id);
         const appid = localStorage.getItem("appid") || "";
-        const response = await proxyFetch(`https://api.agora.io/${region}/v1/projects/${appid}/cloud-player/players/${id}`, {
+        const response = await proxyFetch(`https://api.agora.io/${region}/v1/projects/${appid}/cloud-player/players/${encodeURIComponent(id)}`, {
             method: "DELETE",
             headers: {
                 "Accept": "application/json",
@@ -633,29 +695,22 @@ async function deleteMediaPullById(id) {
                 "Authorization": getAuthHeaders()
             }
         });
-        // Handle empty response body (200 OK with empty body or 204 No Content)
-        const responseText = await response.text();
-        let result = {};
-        
-        if (responseText && responseText.trim() !== "") {
-            try {
-                result = JSON.parse(responseText);
-                responseEl.textContent = JSON.stringify(result, null, 2);
-            } catch (e) {
-                responseEl.textContent = responseText;
-            }
-        } else {
-            // Empty response body - success
-            responseEl.textContent = `Media Pull deleted successfully (${response.status} ${response.status === 200 ? 'OK' : 'No Content'})`;
-        }
-        
-        // Reset sequence when player is deleted
-        if (id === mediaPullPlayerId) {
+
+        await ensureOk(response);
+
+        // Success: 200 OK with empty body or 204 No Content
+        const result = await readResponseBody(response);
+        responseEl.textContent = result === null
+            ? `Media Pull deleted successfully (${response.status})`
+            : (typeof result === "string" ? result : JSON.stringify(result, null, 2));
+
+        forgetResource("mediapull", id);
+        localStorage.removeItem(`mediapull_url_${id}`);
+        if (id === mediaPullPlayerId || id === document.getElementById("mp-player-id").value.trim()) {
             mediaPullPlayerId = null;
-            mediaPullUpdateSequence = 0;
             document.getElementById("mp-player-id").value = "";
         }
-        
+
         showPopup("Media Pull deleted successfully!");
     } catch (error) {
         responseEl.textContent = `Error: ${error.message}`;
@@ -667,6 +722,229 @@ async function deleteMediaPullById(id) {
 // MEDIA PUSH
 // ============================================
 
+// Build the destination RTMP URL from the selected destination's server + key.
+// Returns "" when either part is missing.
+function buildMediaPushRtmpUrl() {
+    const destination = document.getElementById("mps-destination").value;
+    const ids = {
+        facebook: ["mps-fb-url", "mps-fb-key"],
+        youtube: ["mps-yt-url", "mps-yt-key"],
+        custom: ["mps-custom-url", "mps-custom-key"]
+    }[destination];
+    if (!ids) return "";
+    const server = document.getElementById(ids[0]).value.trim();
+    const key = document.getElementById(ids[1]).value.trim();
+    if (!server || !key) return "";
+    return joinRtmpUrl(server, key);
+}
+
+function parseIntOrNull(value) {
+    if (value === null || value === undefined || String(value).trim() === "") return null;
+    const n = parseInt(value, 10);
+    return isNaN(n) ? null : n;
+}
+
+function parseCanvasColor(value) {
+    if (!value) return null;
+    const hex = value.trim().replace(/^#/, "").replace(/^0x/i, "");
+    const n = parseInt(hex, 16);
+    return isNaN(n) ? null : n;
+}
+
+// Validate transcoding values against the documented Media Push ranges
+function validateMediaPushValues(v) {
+    const errors = [];
+    const inRange = (val, min, max, label) => {
+        if (val !== null && (val < min || val > max)) errors.push(`${label} must be ${min}-${max}`);
+    };
+    inRange(v.canvasWidth, 66, 1920, "Canvas width");
+    inRange(v.canvasHeight, 66, 1920, "Canvas height");
+    inRange(v.videoBitrate, 1, 10000, "Video bitrate");
+    inRange(v.videoFramerate, 1, 30, "Video frame rate");
+    inRange(v.audioBitrate, 32, 128, "Audio bitrate");
+    if (v.audioSampleRate !== null && ![32000, 44100, 48000].includes(v.audioSampleRate)) {
+        errors.push("Audio sample rate must be 32000, 44100 or 48000");
+    }
+    if (v.audioChannels !== null && ![1, 2].includes(v.audioChannels)) {
+        errors.push("Audio channels must be 1 or 2");
+    }
+    return errors;
+}
+
+function readMediaPushVideoForm() {
+    return {
+        canvasWidth: parseIntOrNull(document.getElementById("mps-canvas-width").value),
+        canvasHeight: parseIntOrNull(document.getElementById("mps-canvas-height").value),
+        canvasColor: parseCanvasColor(document.getElementById("mps-canvas-color").value),
+        videoBitrate: parseIntOrNull(document.getElementById("mps-video-bitrate").value),
+        videoFramerate: parseIntOrNull(document.getElementById("mps-video-framerate").value),
+        videoGop: parseIntOrNull(document.getElementById("mps-video-gop").value),
+        placeholderImage: document.getElementById("mps-placeholder-image").value.trim(),
+        layoutType: parseInt(document.getElementById("mps-layout-type").value, 10) || 0,
+        maxResolutionUid: parseIntOrNull(document.getElementById("mps-vertical-max-uid").value),
+        fillMode: document.getElementById("mps-vertical-fill-mode").value
+    };
+}
+
+// Build the Media Push create request. Returns { body, regionHintIp, errors }.
+function buildMediaPushStartBody() {
+    const errors = [];
+    const mode = document.getElementById("mps-mode").value;
+    const channel = document.getElementById("mps-channel").value.trim();
+    const name = document.getElementById("mps-name").value.trim();
+    const uidRaw = document.getElementById("mps-uid").value.trim() || "444";
+    const regionHintIp = document.getElementById("mps-region-hint-ip").value.trim();
+    const idleTimeout = parseIntOrNull(document.getElementById("mps-idle-timeout").value);
+    const jitterBufferSizeMs = parseIntOrNull(document.getElementById("mps-jitter-buffer").value);
+
+    if (!channel) errors.push("Channel Name is required");
+    const uid = parseIntOrNull(uidRaw);
+    if (uid === null || !/^\d+$/.test(uidRaw)) errors.push("UID must be a number");
+
+    const rtmpUrl = buildMediaPushRtmpUrl();
+    if (!rtmpUrl) errors.push("RTMP URL and Stream Key are required for the selected destination");
+
+    const converter = {
+        name: name || `Converter_${Date.now()}`,
+        rtmpUrl: rtmpUrl
+    };
+    if (idleTimeout !== null) converter.idleTimeout = idleTimeout;
+    if (jitterBufferSizeMs !== null) {
+        if (jitterBufferSizeMs >= 0 && jitterBufferSizeMs <= 1000) {
+            converter.jitterBufferSizeMs = jitterBufferSizeMs;
+        } else {
+            errors.push("Jitter buffer must be 0-1000 ms");
+        }
+    }
+
+    if (mode === "raw") {
+        // Non-transcoded: push the stream of an existing publisher as-is
+        converter.rawOptions = {
+            rtcChannel: channel,
+            rtcStreamUid: uid ?? 0
+        };
+    } else {
+        const v = readMediaPushVideoForm();
+        const audio = {
+            codecProfile: document.getElementById("mps-audio-codec-profile").value,
+            sampleRate: parseIntOrNull(document.getElementById("mps-audio-sample-rate").value) ?? 48000,
+            bitrate: parseIntOrNull(document.getElementById("mps-audio-bitrate").value) ?? 48,
+            audioChannels: parseIntOrNull(document.getElementById("mps-audio-channels").value) ?? 1
+        };
+        const canvasWidth = v.canvasWidth ?? 640;
+        const canvasHeight = v.canvasHeight ?? 360;
+        errors.push(...validateMediaPushValues({
+            ...v, canvasWidth, canvasHeight,
+            audioBitrate: audio.bitrate, audioSampleRate: audio.sampleRate, audioChannels: audio.audioChannels
+        }));
+
+        const videoOptions = {
+            canvas: { width: canvasWidth, height: canvasHeight },
+            bitrate: v.videoBitrate ?? 800,
+            frameRate: v.videoFramerate ?? 15,
+            codec: document.getElementById("mps-video-codec").value,
+            codecProfile: document.getElementById("mps-video-codec-profile").value
+        };
+        if (v.canvasColor !== null) videoOptions.canvas.color = v.canvasColor;
+        if (v.videoGop !== null) videoOptions.gop = v.videoGop;
+        if (v.placeholderImage) videoOptions.defaultPlaceholderImageUrl = v.placeholderImage;
+
+        if (v.layoutType === 1) {
+            // Vertical layout: `vertical` is required when layoutType is 1.
+            // maxResolutionUid is optional (loudest speaker otherwise; layout refreshes every 3s).
+            videoOptions.layoutType = 1;
+            videoOptions.vertical = { fillMode: v.fillMode };
+            if (v.maxResolutionUid !== null) videoOptions.vertical.maxResolutionUid = v.maxResolutionUid;
+        } else {
+            // Custom layout: `layout` is required when layoutType is 0
+            videoOptions.layout = [{
+                rtcStreamUid: uid ?? 0,
+                region: { xPos: 0, yPos: 0, zIndex: 1, width: canvasWidth, height: canvasHeight }
+            }];
+        }
+
+        const audioStreamUids = document.getElementById("mps-audio-stream-uids").value;
+        if (audioStreamUids.trim()) {
+            audio.rtcStreamUids = audioStreamUids.split(",").map(s => parseInt(s.trim(), 10)).filter(n => !isNaN(n));
+        }
+
+        converter.transcodeOptions = {
+            rtcChannel: channel,
+            audioOptions: audio,
+            videoOptions: videoOptions
+        };
+    }
+
+    return { body: { converter }, regionHintIp, errors };
+}
+
+// Build the Media Push update request. Returns { body, errors }.
+// Per docs: name, idleTimeout, rtcChannel, audioOptions, codec and codecProfile can't be updated,
+// and with vertical layout (layoutType 1) only rtmpUrl can be updated.
+function buildMediaPushUpdateBody() {
+    const errors = [];
+    const converter = {};
+    const fields = [];
+
+    const rtmpUrl = buildMediaPushRtmpUrl();
+    if (rtmpUrl) {
+        converter.rtmpUrl = rtmpUrl;
+        fields.push("rtmpUrl");
+    }
+
+    const mode = document.getElementById("mps-mode").value;
+    const v = readMediaPushVideoForm();
+    if (mode === "transcoded" && v.layoutType !== 1) {
+        errors.push(...validateMediaPushValues({ ...v, audioBitrate: null, audioSampleRate: null, audioChannels: null }));
+        const videoOptions = {};
+
+        if (v.canvasWidth !== null || v.canvasHeight !== null || v.canvasColor !== null) {
+            videoOptions.canvas = {};
+            if (v.canvasWidth !== null) videoOptions.canvas.width = v.canvasWidth;
+            if (v.canvasHeight !== null) videoOptions.canvas.height = v.canvasHeight;
+            if (v.canvasColor !== null) videoOptions.canvas.color = v.canvasColor;
+            fields.push("transcodeOptions.videoOptions.canvas");
+
+            // Keep the layout region in step with the canvas size
+            const uid = parseIntOrNull(document.getElementById("mps-uid").value) ?? 444;
+            if (v.canvasWidth !== null && v.canvasHeight !== null) {
+                videoOptions.layout = [{
+                    rtcStreamUid: uid,
+                    region: { xPos: 0, yPos: 0, zIndex: 1, width: v.canvasWidth, height: v.canvasHeight }
+                }];
+                fields.push("transcodeOptions.videoOptions.layout");
+            }
+        }
+        if (v.videoBitrate !== null) {
+            videoOptions.bitrate = v.videoBitrate;
+            fields.push("transcodeOptions.videoOptions.bitrate");
+        }
+        if (v.videoFramerate !== null) {
+            videoOptions.frameRate = v.videoFramerate;
+            fields.push("transcodeOptions.videoOptions.frameRate");
+        }
+        if (v.videoGop !== null) {
+            videoOptions.gop = v.videoGop;
+            fields.push("transcodeOptions.videoOptions.gop");
+        }
+        if (v.placeholderImage) {
+            videoOptions.defaultPlaceholderImageUrl = v.placeholderImage;
+            fields.push("transcodeOptions.videoOptions.defaultPlaceholderImageUrl");
+        }
+        if (Object.keys(videoOptions).length > 0) {
+            converter.transcodeOptions = { videoOptions };
+        }
+    } else if (mode === "transcoded" && v.layoutType === 1 && !rtmpUrl) {
+        errors.push("With vertical layout only the RTMP URL can be updated: enter a destination URL and stream key");
+    }
+
+    if (fields.length === 0 && errors.length === 0) {
+        errors.push("Nothing to update: enter a new RTMP URL/stream key or change transcoding options");
+    }
+
+    return { body: { converter, fields: fields.join(",") }, errors };
+}
+
 async function startMediaPush() {
     try {
         validateCredentials();
@@ -674,162 +952,23 @@ async function startMediaPush() {
         showPopup(error.message);
         return;
     }
-    
+
     refreshCredentials();
-    const mode = document.getElementById("mps-mode").value;
-    const channel = document.getElementById("mps-channel").value;
-    const name = document.getElementById("mps-name").value;
-    const uid = document.getElementById("mps-uid").value || "444";
-    const token = document.getElementById("mps-token").value;
-    const destination = document.getElementById("mps-destination").value;
-    const regionHintIp = document.getElementById("mps-region-hint-ip").value;
-    const idleTimeout = document.getElementById("mps-idle-timeout").value;
-    const jitterBufferSizeMs = document.getElementById("mps-jitter-buffer").value;
-    
-    if (!channel) {
-        showPopup("Channel Name is required");
+    const { body, regionHintIp, errors } = buildMediaPushStartBody();
+    if (errors.length) {
+        showPopup(errors.join("; "));
         return;
     }
-    
+
     const responseEl = document.getElementById("mps-response");
     responseEl.textContent = "Starting Media Push...";
-    
-    // Build RTMP URL based on destination
-    let rtmpUrl = "";
-    if (destination === "facebook") {
-        const fbUrl = document.getElementById("mps-fb-url").value;
-        const fbKey = document.getElementById("mps-fb-key").value;
-        if (!fbUrl || !fbKey) {
-            showPopup("Facebook URL and Stream Key are required");
-            return;
-        }
-        rtmpUrl = fbUrl + "/" + fbKey;
-    } else if (destination === "youtube") {
-        const ytUrl = document.getElementById("mps-yt-url").value;
-        const ytKey = document.getElementById("mps-yt-key").value;
-        if (!ytUrl || !ytKey) {
-            showPopup("YouTube URL and Stream Key are required");
-            return;
-        }
-        rtmpUrl = ytUrl + "/" + ytKey;
-    } else if (destination === "custom") {
-        const customUrl = document.getElementById("mps-custom-url").value;
-        const customKey = document.getElementById("mps-custom-key").value;
-        if (!customUrl || !customKey) {
-            showPopup("Custom RTMP URL and Stream Key are required");
-            return;
-        }
-        rtmpUrl = customUrl + "/" + customKey;
-    }
-    
-    const body = {
-        converter: {
-            rtmpUrl: rtmpUrl
-        }
-    };
-    
-    // Add optional name
-    if (name) {
-        body.converter.name = name;
-    } else {
-        body.converter.name = `Converter_${Date.now()}`;
-    }
-    
-    // Add optional fields
-    if (idleTimeout) {
-        body.converter.idleTimeout = parseInt(idleTimeout);
-    }
-    if (jitterBufferSizeMs) {
-        const jitter = parseInt(jitterBufferSizeMs);
-        if (jitter >= 0 && jitter <= 1000) {
-            body.converter.jitterBufferSizeMs = jitter;
-        }
-    }
-    
-    if (mode === "raw") {
-        // Non-transcoded mode (rawOptions)
-        body.converter.rawOptions = {
-                rtcChannel: channel,
-                rtcStreamUid: uid ? parseInt(uid) : 0
-        };
-        if (token) body.converter.rawOptions.rtcToken = token;
-    } else {
-        // Transcoded mode (transcodeOptions) - simplified version for now
-        // Full implementation would include all layout options
-        const canvasWidth = parseInt(document.getElementById("mps-canvas-width").value) || 640;
-        const canvasHeight = parseInt(document.getElementById("mps-canvas-height").value) || 360;
-        const videoBitrate = parseInt(document.getElementById("mps-video-bitrate").value) || 800;
-        const videoFramerate = parseInt(document.getElementById("mps-video-framerate").value) || 15;
-        const audioCodecProfile = document.getElementById("mps-audio-codec-profile").value;
-        const audioSampleRate = parseInt(document.getElementById("mps-audio-sample-rate").value) || 48000;
-        const audioBitrate = parseInt(document.getElementById("mps-audio-bitrate").value) || 48;
-        const audioChannels = parseInt(document.getElementById("mps-audio-channels").value) || 1;
-        
-        body.converter.transcodeOptions = {
-            rtcChannel: channel,
-            audioOptions: {
-                codecProfile: audioCodecProfile,
-                sampleRate: audioSampleRate,
-                bitrate: audioBitrate,
-                audioChannels: audioChannels
-            },
-            videoOptions: {
-                canvas: { width: canvasWidth, height: canvasHeight },
-                bitrate: videoBitrate,
-                frameRate: videoFramerate,
-                codec: document.getElementById("mps-video-codec").value,
-                codecProfile: document.getElementById("mps-video-codec-profile").value
-            }
-        };
-        
-        if (token) body.converter.transcodeOptions.rtcToken = token;
-        
-        const audioStreamUids = document.getElementById("mps-audio-stream-uids").value;
-        if (audioStreamUids) {
-            body.converter.transcodeOptions.audioOptions.rtcStreamUids = audioStreamUids.split(",").map(uid => parseInt(uid.trim())).filter(uid => !isNaN(uid));
-        }
-        
-        const layoutType = parseInt(document.getElementById("mps-layout-type").value) || 0;
-        if (layoutType === 1) {
-            body.converter.transcodeOptions.videoOptions.layoutType = 1;
-            const maxResolutionUid = document.getElementById("mps-vertical-max-uid").value;
-            if (maxResolutionUid) {
-                body.converter.transcodeOptions.videoOptions.vertical = {
-                    maxResolutionUid: parseInt(maxResolutionUid),
-                    fillMode: document.getElementById("mps-vertical-fill-mode").value,
-                    refreshIntervalSec: parseInt(document.getElementById("mps-vertical-refresh").value) || 4
-                };
-            }
-        } else if (uid) {
-            body.converter.transcodeOptions.videoOptions.layout = [{
-                rtcStreamUid: parseInt(uid),
-                region: { xPos: 0, yPos: 0, zIndex: 1, width: canvasWidth, height: canvasHeight }
-            }];
-        }
-        
-        const placeholderImage = document.getElementById("mps-placeholder-image").value;
-        if (placeholderImage) {
-            body.converter.transcodeOptions.videoOptions.defaultPlaceholderImageUrl = placeholderImage;
-        }
-        
-        const videoGop = document.getElementById("mps-video-gop").value;
-        if (videoGop) {
-            body.converter.transcodeOptions.videoOptions.gop = parseInt(videoGop);
-        }
-        
-        const canvasColor = document.getElementById("mps-canvas-color").value;
-        if (canvasColor) {
-            body.converter.transcodeOptions.videoOptions.canvas.color = parseInt(canvasColor.replace("#", ""), 16) || 0;
-        }
-    }
-    
+
     try {
-        refreshCredentials();
         let url = `https://api.agora.io/${region}/v1/projects/${appid}/rtmp-converters`;
         if (regionHintIp) {
             url += `?regionHintIp=${encodeURIComponent(regionHintIp)}`;
         }
-        
+
         const response = await proxyFetch(url, {
             method: "POST",
             headers: {
@@ -838,23 +977,22 @@ async function startMediaPush() {
             },
             body: JSON.stringify(body)
         });
-        
-        if (!response.ok) {
-            const errorText = await response.text();
-            throw new Error(`HTTP ${response.status}: ${errorText}`);
-        }
+
+        await ensureOk(response);
         const pushResult = await response.json();
         responseEl.textContent = JSON.stringify(pushResult, null, 2);
-        
+
         if (pushResult.converter && pushResult.converter.id) {
-            mediaPushConverterId = pushResult.converter.id;
-            mediaPushUpdateSequence = 0; // Reset sequence
-            document.getElementById("mps-converter-id").value = pushResult.converter.id;
+            const id = pushResult.converter.id;
+            mediaPushConverterId = id;
+            forgetResource("mediapush", id);
+            rememberResourceRegion("mediapush", id, region);
+            document.getElementById("mps-converter-id").value = id;
             document.getElementById("mps-converter-info").innerHTML = `
                 <div class="modern-panel p-2">
-                    <p class="font-semibold">Converter ID: ${pushResult.converter.id}</p>
-                    <p class="text-sm text-gray-400">Status: ${pushResult.converter.state || "connecting"}</p>
-                    <p class="text-sm text-gray-400">Name: ${pushResult.converter.name || name || "N/A"}</p>
+                    <p class="font-semibold">Converter ID: ${escapeHtml(id)}</p>
+                    <p class="text-sm text-gray-400">Status: ${escapeHtml(pushResult.converter.state || "connecting")}</p>
+                    <p class="text-sm text-gray-400">Name: ${escapeHtml(pushResult.converter.name || body.converter.name || "N/A")}</p>
                 </div>
             `;
             showPopup("Media Push started successfully!");
@@ -874,55 +1012,62 @@ async function listMediaPush() {
         showPopup(error.message);
         return;
     }
-    
+
     refreshCredentials();
     const responseEl = document.getElementById("mps-response");
-    const queryChannel = document.getElementById("mps-query-channel").value;
-    
-    // Build URL - either all converters or channel-specific
-    let url = `https://api.agora.io/v1/projects/${appid}/rtmp-converters`;
-    if (queryChannel) {
-        url = `https://api.agora.io/v1/projects/${appid}/channels/${encodeURIComponent(queryChannel)}/rtmp-converters`;
-    }
-    
+    const queryChannel = document.getElementById("mps-query-channel").value.trim();
+
+    // List has no region prefix
+    const baseUrl = queryChannel
+        ? `https://api.agora.io/v1/projects/${appid}/channels/${encodeURIComponent(queryChannel)}/rtmp-converters`
+        : `https://api.agora.io/v1/projects/${appid}/rtmp-converters`;
+
     responseEl.textContent = "Listing Media Push converters...";
-    
+
     try {
-        const response = await proxyFetch(url, {
-            method: "GET",
-            headers: {
-                "Content-Type": "application/json",
-                "Authorization": getAuthHeaders()
-            },
-        });
-        
-        if (!response.ok) {
-            const errorText = await response.text();
-            throw new Error(`HTTP ${response.status}: ${errorText}`);
+        const members = [];
+        const pages = [];
+        let totalCount = null;
+        let cursor = null;
+        // Follow the cursor until it is 0 (bounded to avoid runaway loops)
+        for (let page = 0; page < 20; page++) {
+            const url = cursor ? `${baseUrl}?cursor=${encodeURIComponent(cursor)}` : baseUrl;
+            const response = await proxyFetch(url, {
+                method: "GET",
+                headers: {
+                    "Content-Type": "application/json",
+                    "Authorization": getAuthHeaders()
+                },
+            });
+            await ensureOk(response);
+            const result = await response.json();
+            pages.push(result);
+            const data = result.data || {};
+            if (Array.isArray(data.members)) members.push(...data.members);
+            if (data.total_count !== undefined) totalCount = data.total_count;
+            cursor = data.cursor;
+            if (!cursor || String(cursor) === "0") break;
         }
-        
-        const result = await response.json();
-        responseEl.textContent = JSON.stringify(result, null, 2);
-        
-        // Display list - handle new response format with data.members
+
+        responseEl.textContent = JSON.stringify(pages.length === 1 ? pages[0] : pages, null, 2);
+
         const infoEl = document.getElementById("mps-converter-info");
-        const members = result.data && result.data.members ? result.data.members : (result.converters || []);
-        
-        if (members && members.length > 0) {
+        if (members.length > 0) {
             infoEl.innerHTML = `
                 <div class="space-y-2">
-                    <p class="text-sm font-semibold">Found ${members.length} converter(s)${result.data && result.data.total_count ? ` (Total: ${result.data.total_count})` : ""}</p>
-                    ${members.map(converter => `
+                    <p class="text-sm font-semibold">Found ${members.length} converter(s)${totalCount !== null ? ` (Total: ${escapeHtml(totalCount)})` : ""}</p>
+                    ${members.map(converter => {
+                        const id = converter.converterId || converter.id;
+                        return `
                         <div class="modern-panel p-2">
-                            <p class="font-semibold">Converter ID: ${converter.id || converter.converterId}</p>
-                            <p class="text-sm text-gray-400">Status: ${converter.state || "Unknown"}</p>
-                            <p class="text-sm text-gray-400">Channel: ${converter.rtcChannel || converter.channelName || "N/A"}</p>
-                            <p class="text-sm text-gray-400">Name: ${converter.converterName || converter.name || "N/A"}</p>
-                            <p class="text-sm text-gray-400">RTMP URL: ${converter.rtmpUrl || "N/A"}</p>
-                            <button onclick="document.getElementById('mps-converter-id').value='${converter.id || converter.converterId}'; showPopup('Converter ID set!')" class="modern-btn modern-btn-secondary mt-2 text-xs">Use This ID</button>
-                        </div>
-                    `).join("")}
-                    ${result.data && result.data.cursor && result.data.cursor !== "0" ? `<p class="text-xs text-gray-500 mt-2">Note: More results available (cursor: ${result.data.cursor}). Use cursor parameter for pagination.</p>` : ""}
+                            <p class="font-semibold">Converter ID: ${escapeHtml(id)}</p>
+                            <p class="text-sm text-gray-400">Status: ${escapeHtml(converter.state || "Unknown")}</p>
+                            <p class="text-sm text-gray-400">Channel: ${escapeHtml(converter.rtcChannel || "N/A")}</p>
+                            <p class="text-sm text-gray-400">Name: ${escapeHtml(converter.converterName || "N/A")}</p>
+                            <p class="text-sm text-gray-400">RTMP URL: ${escapeHtml(converter.rtmpUrl || "N/A")}</p>
+                            <button onclick="document.getElementById('mps-converter-id').value='${escapeHtml(id)}'; showPopup('Converter ID set!')" class="modern-btn modern-btn-secondary mt-2 text-xs">Use This ID</button>
+                        </div>`;
+                    }).join("")}
                 </div>
             `;
             showPopup(`Found ${members.length} converter(s)`);
@@ -933,12 +1078,8 @@ async function listMediaPush() {
     } catch (error) {
         responseEl.textContent = `Error: ${error.message}`;
         showPopup(`Error: ${error.message}`);
-        
     }
 }
-
-// Track update sequence number
-let mediaPushUpdateSequence = 0;
 
 async function getMediaPushStatus() {
     try {
@@ -947,48 +1088,46 @@ async function getMediaPushStatus() {
         showPopup(error.message);
         return;
     }
-    
+
     refreshCredentials();
-    const idInput = document.getElementById("mps-converter-id").value;
+    const idInput = document.getElementById("mps-converter-id").value.trim();
     if (!idInput) {
         showPopup("Please enter a Converter ID");
         return;
     }
-    
+
     const responseEl = document.getElementById("mps-response");
     responseEl.textContent = "Getting Converter status...";
-    
+
     try {
-        const response = await proxyFetch(`https://api.agora.io/${region}/v1/projects/${appid}/rtmp-converters/${idInput}`, {
+        const resourceRegion = getResourceRegion("mediapush", idInput);
+        const response = await proxyFetch(`https://api.agora.io/${resourceRegion}/v1/projects/${appid}/rtmp-converters/${encodeURIComponent(idInput)}`, {
             method: "GET",
             headers: {
                 "Content-Type": "application/json",
                 "Authorization": getAuthHeaders()
             }
         });
-        
-        if (!response.ok) {
-            const errorText = await response.text();
-            throw new Error(`HTTP ${response.status}: ${errorText}`);
-        }
-        
+
+        await ensureOk(response);
         const result = await response.json();
         responseEl.textContent = JSON.stringify(result, null, 2);
-        
-        // Display converter info
+
+        // Transcoded responses are flat; raw responses are wrapped in `converter`
+        const c = result.converter || result;
         const infoEl = document.getElementById("mps-converter-info");
         infoEl.innerHTML = `
             <div class="modern-panel p-2">
-                <p class="font-semibold">Converter ID: ${result.id || result.converterId || idInput}</p>
-                <p class="text-sm text-gray-400">Status: ${result.state || "Unknown"}</p>
-                <p class="text-sm text-gray-400">Name: ${result.name || "N/A"}</p>
-                <p class="text-sm text-gray-400">Channel: ${result.transcodeOptions?.rtcChannel || result.rawOptions?.rtcChannel || "N/A"}</p>
-                <p class="text-sm text-gray-400">RTMP URL: ${result.rtmpUrl || "N/A"}</p>
-                ${result.createTs ? `<p class="text-sm text-gray-400">Created: ${new Date(result.createTs * 1000).toLocaleString()}</p>` : ""}
-                ${result.updateTs ? `<p class="text-sm text-gray-400">Updated: ${new Date(result.updateTs * 1000).toLocaleString()}</p>` : ""}
+                <p class="font-semibold">Converter ID: ${escapeHtml(c.id || idInput)}</p>
+                <p class="text-sm text-gray-400">Status: ${escapeHtml(c.state || "Unknown")}</p>
+                <p class="text-sm text-gray-400">Name: ${escapeHtml(c.name || "N/A")}</p>
+                <p class="text-sm text-gray-400">Channel: ${escapeHtml(c.transcodeOptions?.rtcChannel || c.rawOptions?.rtcChannel || "N/A")}</p>
+                <p class="text-sm text-gray-400">RTMP URL: ${escapeHtml(c.rtmpUrl || "N/A")}</p>
+                ${c.createTs ? `<p class="text-sm text-gray-400">Created: ${new Date(c.createTs * 1000).toLocaleString()}</p>` : ""}
+                ${c.updateTs ? `<p class="text-sm text-gray-400">Updated: ${new Date(c.updateTs * 1000).toLocaleString()}</p>` : ""}
             </div>
         `;
-        
+
         showPopup("Converter status retrieved successfully!");
     } catch (error) {
         responseEl.textContent = `Error: ${error.message}`;
@@ -1003,9 +1142,9 @@ async function updateMediaPush() {
         showPopup(error.message);
         return;
     }
-    
+
     refreshCredentials();
-    const idInput = document.getElementById("mps-converter-id").value;
+    const idInput = document.getElementById("mps-converter-id").value.trim();
     if (idInput) {
         mediaPushConverterId = idInput;
     }
@@ -1013,104 +1152,20 @@ async function updateMediaPush() {
         showPopup("No Converter ID available. Start a Media Push first or enter an ID.");
         return;
     }
-    
-    const destination = document.getElementById("mps-destination").value;
-    let rtmpUrl = "";
-    
-    if (destination === "facebook") {
-        const fbUrl = document.getElementById("mps-fb-url").value;
-        const fbKey = document.getElementById("mps-fb-key").value;
-        rtmpUrl = fbUrl + "/" + fbKey;
-    } else if (destination === "youtube") {
-        const ytUrl = document.getElementById("mps-yt-url").value;
-        const ytKey = document.getElementById("mps-yt-key").value;
-        rtmpUrl = ytUrl + "/" + ytKey;
-    } else if (destination === "custom") {
-        const customUrl = document.getElementById("mps-custom-url").value;
-        const customKey = document.getElementById("mps-custom-key").value;
-        rtmpUrl = customUrl + "/" + customKey;
+
+    const { body, errors } = buildMediaPushUpdateBody();
+    if (errors.length) {
+        showPopup(errors.join("; "));
+        return;
     }
-    
+
     const responseEl = document.getElementById("mps-response");
     responseEl.textContent = "Updating Media Push...";
-    
-    // Build update body - only include updateable fields
-    const body = {
-        converter: {}
-    };
-    
-    const fields = [];
-    
-    // RTMP URL is always updateable
-    if (rtmpUrl) {
-        body.converter.rtmpUrl = rtmpUrl;
-        fields.push("rtmpUrl");
-    }
-    
-    // Video options are updateable (but not codec/codecProfile)
-    const mode = document.getElementById("mps-mode").value;
-    if (mode === "transcoded") {
-        body.converter.transcodeOptions = {
-            videoOptions: {}
-        };
-        
-        const canvasWidth = document.getElementById("mps-canvas-width").value;
-        const canvasHeight = document.getElementById("mps-canvas-height").value;
-        const canvasColor = document.getElementById("mps-canvas-color").value;
-        
-        if (canvasWidth || canvasHeight || canvasColor) {
-            body.converter.transcodeOptions.videoOptions.canvas = {};
-            if (canvasWidth) body.converter.transcodeOptions.videoOptions.canvas.width = parseInt(canvasWidth);
-            if (canvasHeight) body.converter.transcodeOptions.videoOptions.canvas.height = parseInt(canvasHeight);
-            if (canvasColor) body.converter.transcodeOptions.videoOptions.canvas.color = parseInt(canvasColor.replace("#", ""), 16) || 0;
-            fields.push("transcodeOptions.videoOptions.canvas");
-        }
-        
-        const videoBitrate = document.getElementById("mps-video-bitrate").value;
-        const videoFramerate = document.getElementById("mps-video-framerate").value;
-        const videoGop = document.getElementById("mps-video-gop").value;
-        const placeholderImage = document.getElementById("mps-placeholder-image").value;
-        
-        if (videoBitrate) {
-            body.converter.transcodeOptions.videoOptions.bitrate = parseInt(videoBitrate);
-            fields.push("transcodeOptions.videoOptions.bitrate");
-        }
-        if (videoFramerate) {
-            body.converter.transcodeOptions.videoOptions.frameRate = parseInt(videoFramerate);
-            fields.push("transcodeOptions.videoOptions.frameRate");
-        }
-        if (videoGop) {
-            body.converter.transcodeOptions.videoOptions.gop = parseInt(videoGop);
-            fields.push("transcodeOptions.videoOptions.gop");
-        }
-        if (placeholderImage) {
-            body.converter.transcodeOptions.videoOptions.defaultPlaceholderImageUrl = placeholderImage;
-            fields.push("transcodeOptions.videoOptions.defaultPlaceholderImageUrl");
-        }
-        
-        // Vertical layout options (only for vertical layout)
-        const layoutType = parseInt(document.getElementById("mps-layout-type").value) || 0;
-        if (layoutType === 1) {
-            const maxResolutionUid = document.getElementById("mps-vertical-max-uid").value;
-            if (maxResolutionUid) {
-                body.converter.transcodeOptions.videoOptions.vertical = {
-                    maxResolutionUid: parseInt(maxResolutionUid),
-                    fillMode: document.getElementById("mps-vertical-fill-mode").value,
-                    refreshIntervalSec: parseInt(document.getElementById("mps-vertical-refresh").value) || 4
-                };
-                fields.push("transcodeOptions.videoOptions.vertical");
-            }
-        }
-    }
-    
-    // Add fields parameter
-    if (fields.length > 0) {
-        body.fields = fields.join(",");
-    }
-    
+
     try {
-        refreshCredentials();
-        const response = await proxyFetch(`https://api.agora.io/${region}/v1/projects/${appid}/rtmp-converters/${mediaPushConverterId}?sequence=${mediaPushUpdateSequence}`, {
+        const resourceRegion = getResourceRegion("mediapush", mediaPushConverterId);
+        const sequence = peekSequence("mediapush", mediaPushConverterId);
+        const response = await proxyFetch(`https://api.agora.io/${resourceRegion}/v1/projects/${appid}/rtmp-converters/${encodeURIComponent(mediaPushConverterId)}?sequence=${sequence}`, {
             method: "PATCH",
             headers: {
                 "Content-Type": "application/json",
@@ -1118,63 +1173,60 @@ async function updateMediaPush() {
             },
             body: JSON.stringify(body)
         });
-        if (!response.ok) {
-            const errorText = await response.text();
-            throw new Error(`HTTP ${response.status}: ${errorText}`);
-        }
-        
-        const result = await response.json();
-        responseEl.textContent = JSON.stringify(result, null, 2);
-        mediaPushUpdateSequence++;
+        await ensureOk(response);
+        commitSequence("mediapush", mediaPushConverterId, sequence);
+
+        const result = await readResponseBody(response);
+        responseEl.textContent = result === null
+            ? `Update successful (sequence ${sequence})`
+            : (typeof result === "string" ? result : JSON.stringify(result, null, 2));
         showPopup("Media Push updated successfully!");
     } catch (error) {
-        responseEl.textContent = `Error: ${error.message}`;
-        showPopup(`Error: ${error.message}`);
         responseEl.textContent = `Error: ${error.message}`;
         showPopup(`Error: ${error.message}`);
     }
 }
 
 async function deleteMediaPush() {
-    const idInput = document.getElementById("mps-converter-id").value;
-    if (idInput) {
-        mediaPushConverterId = idInput;
+    try {
+        validateCredentials();
+    } catch (error) {
+        showPopup(error.message);
+        return;
     }
-    if (!mediaPushConverterId) {
-        mediaPushConverterId = prompt("Enter Converter ID:");
-        if (!mediaPushConverterId) return;
+
+    refreshCredentials();
+    const idInput = document.getElementById("mps-converter-id").value.trim();
+    let converterId = idInput || mediaPushConverterId;
+    if (!converterId) {
+        converterId = (prompt("Enter Converter ID:") || "").trim();
+        if (!converterId) return;
     }
-    
+
     const responseEl = document.getElementById("mps-response");
     responseEl.textContent = "Deleting Media Push...";
-    
+
     try {
-        const response = await proxyFetch(`https://api.agora.io/${region}/v1/projects/${appid}/rtmp-converters/${mediaPushConverterId}`, {
+        const resourceRegion = getResourceRegion("mediapush", converterId);
+        const response = await proxyFetch(`https://api.agora.io/${resourceRegion}/v1/projects/${appid}/rtmp-converters/${encodeURIComponent(converterId)}`, {
             method: "DELETE",
             headers: {
                 "Content-Type": "application/json",
                 "Authorization": getAuthHeaders()
             }
         });
-        
-        // Handle empty response body (200 OK with empty body or 204 No Content)
-        const responseText = await response.text();
-        let result = {};
-        
-        if (responseText && responseText.trim() !== "") {
-            try {
-                result = JSON.parse(responseText);
-                responseEl.textContent = JSON.stringify(result, null, 2);
-            } catch (e) {
-                responseEl.textContent = responseText;
-            }
-        } else {
-            // Empty response body - success
-            responseEl.textContent = `Media Push deleted successfully (${response.status} ${response.status === 200 ? 'OK' : 'No Content'})`;
-        }
-        
+
+        await ensureOk(response);
+
+        // Success: 200 OK with empty body or 204 No Content
+        const result = await readResponseBody(response);
+        responseEl.textContent = result === null
+            ? `Media Push deleted successfully (${response.status})`
+            : (typeof result === "string" ? result : JSON.stringify(result, null, 2));
+
+        forgetResource("mediapush", converterId);
         mediaPushConverterId = null;
-        mediaPushUpdateSequence = 0; // Reset sequence
+        document.getElementById("mps-converter-id").value = "";
         document.getElementById("mps-converter-info").innerHTML = '<p class="text-sm text-gray-400">Converter ID will appear here after creation</p>';
         showPopup("Media Push deleted successfully!");
     } catch (error) {
@@ -2670,6 +2722,18 @@ async function getOBSStreamStatus() {
     }
 }
 
+// Create-stream-key body: settings.{channel, uid (string), expiresAfter (seconds, 0 = never), templateId}
+function buildMediaGatewayStreamKeyBody() {
+    const settings = {
+        channel: document.getElementById("mg-channel").value.trim(),
+        uid: document.getElementById("mg-uid").value.trim() || "333",
+        expiresAfter: parseIntOrNull(document.getElementById("mg-expires-after").value) ?? 0
+    };
+    const templateId = document.getElementById("mg-template-id-create").value.trim();
+    if (templateId) settings.templateId = templateId;
+    return { settings };
+}
+
 async function startMediaGateway() {
     try {
         validateCredentials();
@@ -2679,34 +2743,14 @@ async function startMediaGateway() {
     }
     
     refreshCredentials();
-    const channel = document.getElementById("mg-channel").value;
-    const uid = document.getElementById("mg-uid").value || "333";
-    const token = document.getElementById("mg-token").value;
-    const expiresAfter = document.getElementById("mg-expires-after").value;
-    
-    if (!channel) {
+    const body = buildMediaGatewayStreamKeyBody();
+    if (!body.settings.channel) {
         showPopup("Channel Name is required");
         return;
     }
     
-    const templateIdCreate = document.getElementById("mg-template-id-create").value;
-    
     const responseEl = document.getElementById("mg-response");
     responseEl.textContent = "Creating Media Gateway streaming key...";
-    
-    // Request body structure according to API docs
-    const body = {
-        settings: {
-            channel: channel,
-            uid: uid,
-            expiresAfter: parseInt(expiresAfter) || 0
-        }
-    };
-    
-    // Add optional templateId if provided
-    if (templateIdCreate) {
-        body.settings.templateId = templateIdCreate;
-    }
     
     try {
         refreshCredentials();
@@ -2742,9 +2786,9 @@ async function startMediaGateway() {
             
             document.getElementById("mg-status").innerHTML = `
                 <div class="modern-panel p-2">
-                    <p class="font-semibold">Stream Key: ${gatewayResult.data.streamKey}</p>
-                    <p class="text-sm text-gray-400">Channel: ${gatewayResult.data.channel}</p>
-                    <p class="text-sm text-gray-400">UID: ${gatewayResult.data.uid}</p>
+                    <p class="font-semibold">Stream Key: ${escapeHtml(gatewayResult.data.streamKey)}</p>
+                    <p class="text-sm text-gray-400">Channel: ${escapeHtml(gatewayResult.data.channel)}</p>
+                    <p class="text-sm text-gray-400">UID: ${escapeHtml(gatewayResult.data.uid)}</p>
                     <p class="text-sm text-gray-400">Expires: ${gatewayResult.data.expiresAfter === 0 ? 'Never' : gatewayResult.data.expiresAfter + ' seconds'}</p>
                     <p class="text-xs text-gray-500 mt-2">OBS Settings: Server: ${rtmpURL}, Key: ${gatewayResult.data.streamKey}</p>
                 </div>
@@ -2851,10 +2895,10 @@ async function queryMediaGateway() {
             const data = result.data;
             document.getElementById("mg-status").innerHTML = `
                 <div class="modern-panel p-2">
-                    <p class="font-semibold">Stream Key: ${data.streamKey}</p>
-                    <p class="text-sm text-gray-400">Channel: ${data.channel || "N/A"}</p>
-                    <p class="text-sm text-gray-400">UID: ${data.uid || "N/A"}</p>
-                    <p class="text-sm text-gray-400">Expires After: ${data.expiresAfter || "N/A"} seconds</p>
+                    <p class="font-semibold">Stream Key: ${escapeHtml(data.streamKey)}</p>
+                    <p class="text-sm text-gray-400">Channel: ${escapeHtml(data.channel || "N/A")}</p>
+                    <p class="text-sm text-gray-400">UID: ${escapeHtml(data.uid || "N/A")}</p>
+                    <p class="text-sm text-gray-400">Expires After: ${data.expiresAfter === 0 || data.expiresAfter === "0" ? "Never" : (data.expiresAfter !== undefined ? escapeHtml(data.expiresAfter) + " seconds" : "N/A")}</p>
                     <p class="text-sm text-gray-400">Created At: ${data.createdAt ? new Date(parseInt(data.createdAt) * 1000).toLocaleString() : "N/A"}</p>
                 </div>
             `;
@@ -2929,164 +2973,140 @@ async function destroyMediaGateway() {
 // MEDIA GATEWAY - FLOW CONFIGURATION TEMPLATES
 // ============================================
 
-async function createMediaGatewayTemplate() {
-    const templateId = document.getElementById("mg-template-id").value;
-    if (!templateId) {
-        showPopup("Template ID is required (e.g., 720p, 1080p)");
-        return;
-    }
-    
-    const responseEl = document.getElementById("mg-response");
-    responseEl.textContent = "Creating/Resetting Media Gateway template...";
-    
-    // Read template settings from UI
-    const videoEnabled = document.getElementById("mg-tmpl-video-enabled").checked;
-    const audioEnabled = document.getElementById("mg-tmpl-audio-enabled").checked;
-    
-    const body = {
-        settings: {
-            transcoding: {},
-            jitterBuffer: {
-                size: parseInt(document.getElementById("mg-tmpl-jitter-size").value) || 500,
-                maxSize: parseInt(document.getElementById("mg-tmpl-jitter-max").value) || 800
-            }
-        }
-    };
-    
-    // Add video transcoding if enabled
-    if (videoEnabled) {
-        body.settings.transcoding.video = {
+// Build the stream-template body (shared by Create/Reset, Update and Copy JSON).
+// Schema per Agora: settings.transcoding.{video,audio}, settings.jitterBuffer.size
+function buildMediaGatewayTemplateBody() {
+    const errors = [];
+    const settings = { transcoding: {} };
+
+    if (document.getElementById("mg-tmpl-video-enabled").checked) {
+        const video = {
             enabled: true,
             codec: document.getElementById("mg-tmpl-video-codec").value || "H.264",
-            width: parseInt(document.getElementById("mg-tmpl-video-width").value) || 1280,
-            height: parseInt(document.getElementById("mg-tmpl-video-height").value) || 720,
-            fps: parseInt(document.getElementById("mg-tmpl-video-fps").value) || 24,
-            bitrate: parseInt(document.getElementById("mg-tmpl-video-bitrate").value) || 2200
+            mode: document.getElementById("mg-tmpl-video-mode").value || "force"
         };
-        
-        // Add simulcast stream if values are provided
-        const simWidth = parseInt(document.getElementById("mg-tmpl-video-sim-width").value);
-        const simHeight = parseInt(document.getElementById("mg-tmpl-video-sim-height").value);
-        if (simWidth && simHeight) {
-            body.settings.transcoding.video.simulcastStream = {
-                width: simWidth,
-                height: simHeight,
-                fps: parseInt(document.getElementById("mg-tmpl-video-sim-fps").value) || 24,
-                bitrate: parseInt(document.getElementById("mg-tmpl-video-sim-bitrate").value) || 1670
-            };
+        const width = parseIntOrNull(document.getElementById("mg-tmpl-video-width").value);
+        const height = parseIntOrNull(document.getElementById("mg-tmpl-video-height").value);
+        const fps = parseIntOrNull(document.getElementById("mg-tmpl-video-fps").value);
+        const bitrate = parseIntOrNull(document.getElementById("mg-tmpl-video-bitrate").value);
+        if (width !== null) video.width = width;
+        if (height !== null) video.height = height;
+        if (fps !== null) video.fps = fps;
+        if (bitrate !== null) video.bitrate = bitrate;
+
+        if ((width ?? 0) < 0 || (width ?? 0) > 3840 || (height ?? 0) < 0 || (height ?? 0) > 3840) errors.push("Video width/height must be 0-3840");
+        if ((fps ?? 0) < 0 || (fps ?? 0) > 60) errors.push("Video fps must be 0-60");
+        if ((bitrate ?? 0) < 0 || (bitrate ?? 0) > 20000) errors.push("Video bitrate must be 0-20000 Kbps");
+
+        const simWidth = parseIntOrNull(document.getElementById("mg-tmpl-video-sim-width").value);
+        const simHeight = parseIntOrNull(document.getElementById("mg-tmpl-video-sim-height").value);
+        if (simWidth !== null || simHeight !== null) {
+            const sim = {};
+            if (simWidth !== null) sim.width = simWidth;
+            if (simHeight !== null) sim.height = simHeight;
+            const simFps = parseIntOrNull(document.getElementById("mg-tmpl-video-sim-fps").value);
+            const simBitrate = parseIntOrNull(document.getElementById("mg-tmpl-video-sim-bitrate").value);
+            if (simFps !== null) sim.fps = simFps;
+            if (simBitrate !== null) sim.bitrate = simBitrate;
+            if (width && sim.width && sim.width >= width) errors.push("Simulcast width must be less than the main width");
+            if (height && sim.height && sim.height >= height) errors.push("Simulcast height must be less than the main height");
+            if (fps && sim.fps && sim.fps > fps) errors.push("Simulcast fps must not exceed the main fps");
+            if (bitrate && sim.bitrate && sim.bitrate > bitrate) errors.push("Simulcast bitrate must not exceed the main bitrate");
+            video.simulcastStream = sim;
         }
+
+        if (document.getElementById("mg-tmpl-super-resolution").checked) {
+            const alpha = parseIntOrNull(document.getElementById("mg-tmpl-super-resolution-alpha").value) ?? 128;
+            if (alpha < 1 || alpha > 256) errors.push("Super resolution alpha blending must be 1-256");
+            video.advancedOptions = { superResolution: { enabled: true, alphaBlending: alpha } };
+        }
+
+        settings.transcoding.video = video;
     }
-    
-    // Add audio transcoding if enabled
-    if (audioEnabled) {
-        body.settings.transcoding.audio = {
+
+    if (document.getElementById("mg-tmpl-audio-enabled").checked) {
+        const audio = {
             enabled: true,
-            profile: parseInt(document.getElementById("mg-tmpl-audio-profile").value) || 3
+            profile: parseIntOrNull(document.getElementById("mg-tmpl-audio-profile").value) ?? 0
         };
+        const audioBitrate = parseIntOrNull(document.getElementById("mg-tmpl-audio-bitrate").value);
+        if (audioBitrate !== null) {
+            if (audioBitrate < 16 || audioBitrate > 320) errors.push("Audio bitrate must be 16-320 Kbps");
+            audio.bitrate = audioBitrate;
+        }
+        settings.transcoding.audio = audio;
     }
-    
+
+    const jitterSize = parseIntOrNull(document.getElementById("mg-tmpl-jitter-size").value);
+    if (jitterSize !== null) {
+        if (jitterSize < 0) errors.push("Jitter buffer size must be >= 0");
+        settings.jitterBuffer = { size: jitterSize };
+    }
+
+    return { body: { settings }, errors };
+}
+
+function getMediaGatewayTemplateId() {
+    const templateId = document.getElementById("mg-template-id").value.trim();
+    if (!templateId) return { templateId: null, error: "Template ID is required (e.g., 720p, 1080p)" };
+    if (!/^[A-Za-z0-9_-]{1,33}$/.test(templateId)) {
+        return { templateId: null, error: "Template ID must be 1-33 characters: letters, digits, '-' or '_'" };
+    }
+    return { templateId, error: null };
+}
+
+async function sendMediaGatewayTemplate(method, label) {
+    try {
+        validateCredentials();
+    } catch (error) {
+        showPopup(error.message);
+        return;
+    }
+    refreshCredentials();
+
+    const { templateId, error } = getMediaGatewayTemplateId();
+    if (error) {
+        showPopup(error);
+        return;
+    }
+    const { body, errors } = buildMediaGatewayTemplateBody();
+    if (errors.length) {
+        showPopup(errors.join("; "));
+        return;
+    }
+
+    const responseEl = document.getElementById("mg-response");
+    responseEl.textContent = `${label} Media Gateway template...`;
+
     try {
         const response = await proxyFetch(`https://api.agora.io/${region}/v1/projects/${appid}/rtls/ingress/stream-templates/${encodeURIComponent(templateId)}`, {
-            method: "PUT",
+            method,
             headers: {
                 "Content-Type": "application/json",
                 "Authorization": getAuthHeaders()
             },
             body: JSON.stringify(body),
         });
-        
-        if (!response.ok) {
-            const errorText = await response.text();
-            throw new Error(`HTTP ${response.status}: ${errorText}`);
-        }
-        
-        const result = await response.json();
-        responseEl.textContent = JSON.stringify(result, null, 2);
-        showPopup("Template created/reset successfully!");
+
+        await ensureOk(response);
+        const result = await readResponseBody(response);
+        responseEl.textContent = result === null ? `${response.status} OK` : (typeof result === "string" ? result : JSON.stringify(result, null, 2));
+        showPopup(method === "PATCH"
+            ? "Template updated! Changes apply after the stream is re-pushed (wait ~3 minutes)."
+            : "Template created/reset successfully!");
     } catch (error) {
         responseEl.textContent = `Error: ${error.message}`;
         showPopup(`Error: ${error.message}`);
     }
 }
 
+async function createMediaGatewayTemplate() {
+    await sendMediaGatewayTemplate("PUT", "Creating/Resetting");
+}
+
+// Update is not field-level: the whole video/audio objects from the form are sent
 async function updateMediaGatewayTemplate() {
-    const templateId = document.getElementById("mg-template-id").value;
-    if (!templateId) {
-        showPopup("Template ID is required");
-        return;
-    }
-    
-    const responseEl = document.getElementById("mg-response");
-    responseEl.textContent = "Updating Media Gateway template...";
-    
-    // Read template settings from UI
-    const videoEnabled = document.getElementById("mg-tmpl-video-enabled").checked;
-    const audioEnabled = document.getElementById("mg-tmpl-audio-enabled").checked;
-    
-    const body = {
-        settings: {
-            transcoding: {},
-            jitterBuffer: {
-                size: parseInt(document.getElementById("mg-tmpl-jitter-size").value) || 500,
-                maxSize: parseInt(document.getElementById("mg-tmpl-jitter-max").value) || 800
-            }
-        }
-    };
-    
-    // Add video transcoding if enabled
-    if (videoEnabled) {
-        body.settings.transcoding.video = {
-            enabled: true,
-            codec: document.getElementById("mg-tmpl-video-codec").value || "H.264",
-            width: parseInt(document.getElementById("mg-tmpl-video-width").value) || 1280,
-            height: parseInt(document.getElementById("mg-tmpl-video-height").value) || 720,
-            fps: parseInt(document.getElementById("mg-tmpl-video-fps").value) || 24,
-            bitrate: parseInt(document.getElementById("mg-tmpl-video-bitrate").value) || 2200
-        };
-        
-        // Add simulcast stream if values are provided
-        const simWidth = parseInt(document.getElementById("mg-tmpl-video-sim-width").value);
-        const simHeight = parseInt(document.getElementById("mg-tmpl-video-sim-height").value);
-        if (simWidth && simHeight) {
-            body.settings.transcoding.video.simulcastStream = {
-                width: simWidth,
-                height: simHeight,
-                fps: parseInt(document.getElementById("mg-tmpl-video-sim-fps").value) || 24,
-                bitrate: parseInt(document.getElementById("mg-tmpl-video-sim-bitrate").value) || 1670
-            };
-        }
-    }
-    
-    // Add audio transcoding if enabled
-    if (audioEnabled) {
-        body.settings.transcoding.audio = {
-            enabled: true,
-            profile: parseInt(document.getElementById("mg-tmpl-audio-profile").value) || 3
-        };
-    }
-    
-    try {
-        const response = await proxyFetch(`https://api.agora.io/${region}/v1/projects/${appid}/rtls/ingress/stream-templates/${encodeURIComponent(templateId)}`, {
-            method: "PATCH",
-            headers: {
-                "Content-Type": "application/json",
-                "Authorization": getAuthHeaders()
-            },
-            body: JSON.stringify(body),
-        });
-        
-        if (!response.ok) {
-            const errorText = await response.text();
-            throw new Error(`HTTP ${response.status}: ${errorText}`);
-        }
-        
-        const result = await response.json();
-        responseEl.textContent = JSON.stringify(result, null, 2);
-        showPopup("Template updated successfully!");
-    } catch (error) {
-        responseEl.textContent = `Error: ${error.message}`;
-        showPopup(`Error: ${error.message}`);
-    }
+    await sendMediaGatewayTemplate("PATCH", "Updating");
 }
 
 async function deleteMediaGatewayTemplate() {
@@ -3141,32 +3161,37 @@ async function deleteMediaGatewayTemplate() {
 }
 
 async function setGlobalMediaGatewayTemplate() {
-    const templateId = document.getElementById("mg-template-id").value;
-    if (!templateId) {
-        showPopup("Template ID is required");
+    try {
+        validateCredentials();
+    } catch (error) {
+        showPopup(error.message);
         return;
     }
-    
+    refreshCredentials();
+
+    const { templateId, error } = getMediaGatewayTemplateId();
+    if (error) {
+        showPopup(error);
+        return;
+    }
+
     const responseEl = document.getElementById("mg-response");
     responseEl.textContent = "Setting global Media Gateway template...";
-    
+
     try {
-        const response = await proxyFetch(`https://api.agora.io/${region}/v1/projects/${appid}/rtls/ingress/stream-templates/${encodeURIComponent(templateId)}/global`, {
+        const response = await proxyFetch(`https://api.agora.io/${region}/v1/projects/${appid}/rtls/ingress/appconfig`, {
             method: "PUT",
             headers: {
                 "Content-Type": "application/json",
                 "Authorization": getAuthHeaders()
             },
+            body: JSON.stringify({ settings: { defaultStreamTemplate: templateId } }),
         });
-        
-        if (!response.ok) {
-            const errorText = await response.text();
-            throw new Error(`HTTP ${response.status}: ${errorText}`);
-        }
-        
-        const result = await response.json();
-        responseEl.textContent = JSON.stringify(result, null, 2);
-        showPopup("Global template set successfully!");
+
+        await ensureOk(response);
+        const result = await readResponseBody(response);
+        responseEl.textContent = result === null ? `${response.status} OK` : (typeof result === "string" ? result : JSON.stringify(result, null, 2));
+        showPopup(`Template "${templateId}" set as the global default!`);
     } catch (error) {
         responseEl.textContent = `Error: ${error.message}`;
         showPopup(`Error: ${error.message}`);
@@ -3174,48 +3199,68 @@ async function setGlobalMediaGatewayTemplate() {
 }
 
 // ============================================
-// MEDIA GATEWAY - STREAMING OPERATIONS
+// MEDIA GATEWAY - ONLINE STREAMS
 // ============================================
 
+function getMediaGatewaySid() {
+    const sid = document.getElementById("mg-stream-id").value.trim();
+    if (!sid) showPopup("Stream session ID (sid) is required. Use Query Streaming List to find it.");
+    return sid;
+}
+
+function renderMediaGatewayStream(stream) {
+    return `
+        <div class="modern-panel p-2">
+            <p class="font-semibold">SID: ${escapeHtml(stream.sid)}</p>
+            <p class="text-sm text-gray-400">Channel: ${escapeHtml(stream.channel || "N/A")} | UID: ${escapeHtml(stream.uid || "N/A")}</p>
+            <p class="text-sm text-gray-400">Status: ${escapeHtml(stream.status || "N/A")}${stream.beginAt ? ` | Since: ${escapeHtml(stream.beginAt)}` : ""}</p>
+            ${stream.bitrate !== undefined ? `<p class="text-sm text-gray-400">Bitrate: ${escapeHtml(stream.bitrate)} Kbps</p>` : ""}
+            ${stream.video ? `<p class="text-sm text-gray-400">Video: ${escapeHtml(stream.video.width)}x${escapeHtml(stream.video.height)} @ ${escapeHtml(stream.video.fps)} fps</p>` : ""}
+            ${stream.audio ? `<p class="text-sm text-gray-400">Audio: ${escapeHtml(stream.audio.channels)} ch @ ${escapeHtml(stream.audio.sampleRate)} Hz</p>` : ""}
+            <button onclick="document.getElementById('mg-stream-id').value='${escapeHtml(stream.sid)}'; showPopup('Stream SID set!')" class="modern-btn modern-btn-secondary mt-2 text-xs">Use This SID</button>
+        </div>
+    `;
+}
+
 async function queryStreamingList() {
-    const responseEl = document.getElementById("mg-response");
-    responseEl.textContent = "Querying streaming list...";
-    
     try {
-        const response = await proxyFetch(`https://api.sd-rtn.com/${region}/v1/projects/${appid}/rtls/ingress/streams`, {
+        validateCredentials();
+    } catch (error) {
+        showPopup(error.message);
+        return;
+    }
+    refreshCredentials();
+
+    const channel = document.getElementById("mg-stream-channel").value.trim();
+    const responseEl = document.getElementById("mg-response");
+    responseEl.textContent = "Querying online streams...";
+
+    try {
+        const qs = channel ? `?channel=${encodeURIComponent(channel)}` : "";
+        const response = await proxyFetch(`https://api.agora.io/${region}/v1/projects/${appid}/rtls/ingress/online-streams${qs}`, {
             method: "GET",
             headers: {
                 "Content-Type": "application/json",
                 "Authorization": getAuthHeaders()
-            },
+            }
         });
-        
-        if (!response.ok) {
-            const errorText = await response.text();
-            throw new Error(`HTTP ${response.status}: ${errorText}`);
-        }
-        
+
+        await ensureOk(response);
         const result = await response.json();
         responseEl.textContent = JSON.stringify(result, null, 2);
-        
-        if (result.streams && result.streams.length > 0) {
+
+        const streams = Array.isArray(result.data) ? result.data : [];
+        if (streams.length > 0) {
             document.getElementById("mg-status").innerHTML = `
                 <div class="space-y-2">
-                    <p class="text-sm font-semibold">Found ${result.streams.length} stream(s)</p>
-                    ${result.streams.map(stream => `
-                        <div class="modern-panel p-2">
-                            <p class="font-semibold">Stream ID: ${stream.streamId || stream.id}</p>
-                            <p class="text-sm text-gray-400">Channel: ${stream.channel || "N/A"}</p>
-                            <p class="text-sm text-gray-400">Status: ${stream.status || "N/A"}</p>
-                            <button onclick="document.getElementById('mg-stream-id').value='${stream.streamId || stream.id}'; showPopup('Stream ID set!')" class="modern-btn modern-btn-secondary mt-2 text-xs">Use This Stream ID</button>
-                        </div>
-                    `).join("")}
+                    <p class="text-sm font-semibold">Found ${streams.length} online stream(s)</p>
+                    ${streams.map(renderMediaGatewayStream).join("")}
                 </div>
             `;
-            showPopup(`Found ${result.streams.length} stream(s)`);
+            showPopup(`Found ${streams.length} stream(s)`);
         } else {
-            document.getElementById("mg-status").innerHTML = '<p class="text-sm text-gray-400">No active streams</p>';
-            showPopup("No streams found");
+            document.getElementById("mg-status").innerHTML = '<p class="text-sm text-gray-400">No online streams found</p>';
+            showPopup("No online streams found");
         }
     } catch (error) {
         responseEl.textContent = `Error: ${error.message}`;
@@ -3224,45 +3269,38 @@ async function queryStreamingList() {
 }
 
 async function queryStreamingInformation() {
-    const streamId = document.getElementById("mg-stream-id").value;
-    if (!streamId) {
-        showPopup("Stream ID is required");
+    try {
+        validateCredentials();
+    } catch (error) {
+        showPopup(error.message);
         return;
     }
-    
+    refreshCredentials();
+
+    const sid = getMediaGatewaySid();
+    if (!sid) return;
+
     const responseEl = document.getElementById("mg-response");
-    responseEl.textContent = "Querying streaming information...";
-    
+    responseEl.textContent = "Querying stream information...";
+
     try {
-        const response = await proxyFetch(`https://api.agora.io/${region}/v1/projects/${appid}/rtls/ingress/streams/${encodeURIComponent(streamId)}`, {
+        const response = await proxyFetch(`https://api.agora.io/${region}/v1/projects/${appid}/rtls/ingress/online-streams/${encodeURIComponent(sid)}`, {
             method: "GET",
             headers: {
                 "Content-Type": "application/json",
                 "Authorization": getAuthHeaders()
-            },
+            }
         });
-        
-        if (!response.ok) {
-            const errorText = await response.text();
-            throw new Error(`HTTP ${response.status}: ${errorText}`);
-        }
-        
+
+        await ensureOk(response);
         const result = await response.json();
         responseEl.textContent = JSON.stringify(result, null, 2);
-        
-        if (result.stream || result.data) {
-            const stream = result.stream || result.data || result;
-            document.getElementById("mg-status").innerHTML = `
-                <div class="modern-panel p-2">
-                    <p class="font-semibold">Stream ID: ${stream.streamId || stream.id || streamId}</p>
-                    <p class="text-sm text-gray-400">Channel: ${stream.channel || "N/A"}</p>
-                    <p class="text-sm text-gray-400">Status: ${stream.status || "N/A"}</p>
-                    <p class="text-sm text-gray-400">UID: ${stream.uid || "N/A"}</p>
-                </div>
-            `;
-            showPopup("Streaming information retrieved successfully!");
+
+        if (result.data) {
+            document.getElementById("mg-status").innerHTML = renderMediaGatewayStream({ sid, ...result.data });
+            showPopup("Stream information retrieved!");
         } else {
-            showPopup(`Error: ${result.message || "Failed to get streaming information"}`);
+            showPopup(result.message || "No stream data returned");
         }
     } catch (error) {
         responseEl.textContent = `Error: ${error.message}`;
@@ -3271,36 +3309,33 @@ async function queryStreamingInformation() {
 }
 
 async function forceDisconnectStream() {
-    const streamId = document.getElementById("mg-stream-id").value;
-    if (!streamId) {
-        showPopup("Stream ID is required");
+    try {
+        validateCredentials();
+    } catch (error) {
+        showPopup(error.message);
         return;
     }
-    
-    if (!confirm(`Are you sure you want to force disconnect stream "${streamId}"?`)) {
-        return;
-    }
-    
+    refreshCredentials();
+
+    const sid = getMediaGatewaySid();
+    if (!sid) return;
+
     const responseEl = document.getElementById("mg-response");
     responseEl.textContent = "Force disconnecting stream...";
-    
+
     try {
-        const response = await proxyFetch(`https://api.agora.io/${region}/v1/projects/${appid}/rtls/ingress/streams/${encodeURIComponent(streamId)}/disconnect`, {
-            method: "POST",
+        const response = await proxyFetch(`https://api.agora.io/${region}/v1/projects/${appid}/rtls/ingress/online-streams/${encodeURIComponent(sid)}`, {
+            method: "DELETE",
             headers: {
                 "Content-Type": "application/json",
                 "Authorization": getAuthHeaders()
-            },
+            }
         });
-        
-        if (!response.ok) {
-            const errorText = await response.text();
-            throw new Error(`HTTP ${response.status}: ${errorText}`);
-        }
-        
-        const result = await response.json();
-        responseEl.textContent = JSON.stringify(result, null, 2);
-        showPopup("Stream force disconnected successfully!");
+
+        await ensureOk(response);
+        const result = await readResponseBody(response);
+        responseEl.textContent = result === null ? `${response.status} OK` : (typeof result === "string" ? result : JSON.stringify(result, null, 2));
+        showPopup("Disconnect sent. The encoder may reconnect while its stream key is still valid; delete the key first to prevent that.");
     } catch (error) {
         responseEl.textContent = `Error: ${error.message}`;
         showPopup(`Error: ${error.message}`);
@@ -3308,31 +3343,29 @@ async function forceDisconnectStream() {
 }
 
 async function muteUnmuteStream() {
-    const streamId = document.getElementById("mg-stream-id").value;
-    if (!streamId) {
-        showPopup("Stream ID is required");
-        return;
-    }
-    
-    const muteAudio = document.getElementById("mg-mute-audio").checked;
-    const muteVideo = document.getElementById("mg-mute-video").checked;
-    
-    if (!muteAudio && !muteVideo) {
-        showPopup("Please select at least one option (Audio or Video) to mute");
-        return;
-    }
-    
-    const responseEl = document.getElementById("mg-response");
-    responseEl.textContent = "Updating stream mute settings...";
-    
-    const body = {
-        mute: muteAudio || muteVideo,
-        audio: muteAudio,
-        video: muteVideo
-    };
-    
     try {
-        const response = await proxyFetch(`https://api.sd-rtn.com/${region}/v1/projects/${appid}/rtls/ingress/streams/${encodeURIComponent(streamId)}/mute`, {
+        validateCredentials();
+    } catch (error) {
+        showPopup(error.message);
+        return;
+    }
+    refreshCredentials();
+
+    const sid = getMediaGatewaySid();
+    if (!sid) return;
+
+    const audioMuted = document.getElementById("mg-mute-audio").checked;
+    const videoMuted = document.getElementById("mg-mute-video").checked;
+
+    const responseEl = document.getElementById("mg-response");
+    responseEl.textContent = "Updating stream mute state...";
+
+    // Both fields are required; false = unmute
+    const body = { settings: { videoMuted, audioMuted } };
+
+    try {
+        // Per Agora docs this endpoint is served from api.sd-rtn.com
+        const response = await proxyFetch(`https://api.sd-rtn.com/${region}/v1/projects/${appid}/rtls/ingress/online-streams/${encodeURIComponent(sid)}/mute`, {
             method: "POST",
             headers: {
                 "Content-Type": "application/json",
@@ -3340,18 +3373,11 @@ async function muteUnmuteStream() {
             },
             body: JSON.stringify(body),
         });
-        
-        if (!response.ok) {
-            const errorText = await response.text();
-            throw new Error(`HTTP ${response.status}: ${errorText}`);
-        }
-        
-        const result = await response.json();
-        responseEl.textContent = JSON.stringify(result, null, 2);
-        const muteStatus = [];
-        if (muteAudio) muteStatus.push("audio");
-        if (muteVideo) muteStatus.push("video");
-        showPopup(`Stream ${muteStatus.join(" & ")} ${muteAudio || muteVideo ? "muted" : "unmuted"} successfully!`);
+
+        await ensureOk(response);
+        const result = await readResponseBody(response);
+        responseEl.textContent = result === null ? `${response.status} OK` : (typeof result === "string" ? result : JSON.stringify(result, null, 2));
+        showPopup(`Mute state sent: audio ${audioMuted ? "muted" : "unmuted"}, video ${videoMuted ? "muted" : "unmuted"} (takes effect in ~1s)`);
     } catch (error) {
         responseEl.textContent = `Error: ${error.message}`;
         showPopup(`Error: ${error.message}`);
@@ -3508,11 +3534,11 @@ function addVideoInput() {
             <input type="number" class="video-repeat" placeholder="Repeat (n: play n times, -1: loop, 1: once)" value="1" data-tooltip="Number of times to play the media stream. 1 = play once, -1 = loop infinitely, n = play n times. Cannot be 0." />
         </div>
         <div class="grid grid-cols-2 gap-2 mt-2">
-            <input type="number" class="video-x" placeholder="X" value="${x}" min="0" max="3840" data-tooltip="The x coordinate of the video on the canvas (px). Horizontal displacement of the upper left corner relative to the origin (top-left of canvas)" />
-            <input type="number" class="video-y" placeholder="Y" value="${y}" min="0" max="3840" data-tooltip="The y coordinate of the video on the canvas (px). Vertical displacement of the upper left corner relative to the origin (top-left of canvas)" />
-            <input type="number" class="video-width" placeholder="Width" value="${width}" min="120" max="3840" data-tooltip="The width of the video region on the canvas (px). Range: 120-3840" />
-            <input type="number" class="video-height" placeholder="Height" value="${height}" min="120" max="3840" data-tooltip="The height of the video region on the canvas (px). Range: 120-3840" />
-            <input type="number" class="video-z-order" placeholder="Z-Order" value="2" min="2" max="100" data-tooltip="The layer order of the video on the canvas. 2 represents the layer above the placeholder layer. 100 represents the top layer. Range: 2-100" />
+            <input type="number" class="video-x" placeholder="X" value="${x}" min="0" max="1920" data-tooltip="The x coordinate of the video on the canvas (px). Horizontal displacement of the upper left corner relative to the origin (top-left of canvas)" />
+            <input type="number" class="video-y" placeholder="Y" value="${y}" min="0" max="1920" data-tooltip="The y coordinate of the video on the canvas (px). Vertical displacement of the upper left corner relative to the origin (top-left of canvas)" />
+            <input type="number" class="video-width" placeholder="Width" value="${width}" min="120" max="1920" data-tooltip="The width of the video region on the canvas (px). Range: 120-1920" />
+            <input type="number" class="video-height" placeholder="Height" value="${height}" min="120" max="1920" data-tooltip="The height of the video region on the canvas (px). Range: 120-1920" />
+            <input type="number" class="video-z-order" placeholder="Z-Order" value="2" min="0" max="100" data-tooltip="The layer order of the video on the canvas. 0 is the bottom layer and 100 the top layer. Range: 0-100" />
         </div>
     `;
     container.appendChild(inputDiv);
@@ -3552,7 +3578,7 @@ function addOutput() {
             </div>
         </div>
         <div class="output-cdn-fields" style="display: none;">
-            <input type="text" class="output-stream-url" placeholder="CDN Stream URL (required)" data-tooltip="The CDN streaming address where the transcoded stream will be pushed" />
+            <input type="text" class="output-stream-url" placeholder="CDN Stream URL(s), comma-separated (required)" data-tooltip="1-10 CDN streaming addresses (comma or space separated) where the transcoded stream will be pushed. Sent as the streamUrl array" />
         </div>
         <h4 class="text-sm font-semibold mt-3 mb-2">Audio Options</h4>
         <label class="text-sm text-gray-400">Audio Profile:</label>
@@ -3566,15 +3592,16 @@ function addOutput() {
         </select>
         <h4 class="text-sm font-semibold mt-3 mb-2">Video Options</h4>
         <div class="grid grid-cols-2 gap-2">
-            <input type="number" class="output-video-width" placeholder="Video Width" value="1280" min="120" max="3840" data-tooltip="The width of the transcoded output video in pixels. Range: 120-3840" />
-            <input type="number" class="output-video-height" placeholder="Video Height" value="720" min="120" max="3840" data-tooltip="The height of the transcoded output video in pixels. Range: 120-3840" />
+            <input type="number" class="output-video-width" placeholder="Video Width" value="1280" min="120" max="1920" data-tooltip="The width of the transcoded output video in pixels. Range: 120-1920" />
+            <input type="number" class="output-video-height" placeholder="Video Height" value="720" min="120" max="1920" data-tooltip="The height of the transcoded output video in pixels. Range: 120-1920" />
         </div>
         <input type="number" class="output-video-bitrate" placeholder="Video Bitrate (kbps)" value="2200" min="1" max="10000" data-tooltip="The bitrate of the transcoded output video in kilobits per second. Range: 1-10000" />
         <input type="number" class="output-video-fps" placeholder="Video FPS" value="30" min="1" max="30" data-tooltip="The frame rate (frames per second) of the transcoded output video. Range: 1-30. Default: 15" />
         <label class="text-sm text-gray-400">Video Codec:</label>
         <select class="output-video-codec" data-tooltip="The codec used to transcode the output video. H264 is standard, VP8 is alternative">
             <option value="H264">H264</option>
-            <option value="VP8">VP8</option>
+            <option value="H265">H265</option>
+            <option value="VP8">VP8 (RTC outputs only)</option>
         </select>
         <label class="text-sm text-gray-400">Video Mode (optional, RAW for no transcoding):</label>
         <select class="output-video-mode" data-tooltip="Set to RAW to output video without transcoding (encoding format unchanged). In RAW mode, only 1 video input is allowed">
@@ -3736,10 +3763,10 @@ function addWatermark() {
         </div>
         <input type="text" class="watermark-image-url" placeholder="Watermark Image URL (required, jpg/png)" data-tooltip="The URL of the watermark image. Must be a valid URL with jpg or png suffix" />
         <div class="grid grid-cols-2 gap-2 mt-2">
-            <input type="number" class="watermark-x" placeholder="X" value="0" min="0" max="3840" data-tooltip="The x coordinate of the watermark on the canvas (px). Horizontal displacement of the upper left corner relative to the origin" />
-            <input type="number" class="watermark-y" placeholder="Y" value="0" min="0" max="3840" data-tooltip="The y coordinate of the watermark on the canvas (px). Vertical displacement of the upper left corner relative to the origin" />
-            <input type="number" class="watermark-width" placeholder="Width" value="120" min="120" max="3840" data-tooltip="The width of the watermark in pixels. Range: 120-3840" />
-            <input type="number" class="watermark-height" placeholder="Height" value="120" min="120" max="3840" data-tooltip="The height of the watermark in pixels. Range: 120-3840" />
+            <input type="number" class="watermark-x" placeholder="X" value="0" min="0" max="1920" data-tooltip="The x coordinate of the watermark on the canvas (px). Horizontal displacement of the upper left corner relative to the origin" />
+            <input type="number" class="watermark-y" placeholder="Y" value="0" min="0" max="1920" data-tooltip="The y coordinate of the watermark on the canvas (px). Vertical displacement of the upper left corner relative to the origin" />
+            <input type="number" class="watermark-width" placeholder="Width" value="120" min="120" max="1920" data-tooltip="The width of the watermark in pixels. Range: 120-1920" />
+            <input type="number" class="watermark-height" placeholder="Height" value="120" min="120" max="1920" data-tooltip="The height of the watermark in pixels. Range: 120-1920" />
             <input type="number" class="watermark-z-order" placeholder="Z-Order" value="50" min="0" max="100" data-tooltip="The layer order of the watermark. 0 represents the bottom layer. 100 represents the top layer. Range: 0-100" />
         </div>
         <label class="text-sm text-gray-400 mt-2">Fill Mode:</label>
@@ -3764,11 +3791,11 @@ function collectWatermarks() {
     
     watermarkDivs.forEach(div => {
         const imageUrl = div.querySelector('.watermark-image-url').value;
-        const x = parseInt(div.querySelector('.watermark-x').value) || 0;
-        const y = parseInt(div.querySelector('.watermark-y').value) || 0;
-        const width = parseInt(div.querySelector('.watermark-width').value) || 120;
-        const height = parseInt(div.querySelector('.watermark-height').value) || 120;
-        const zOrder = parseInt(div.querySelector('.watermark-z-order').value) || 50;
+        const x = parseIntOrNull(div.querySelector('.watermark-x').value) ?? 0;
+        const y = parseIntOrNull(div.querySelector('.watermark-y').value) ?? 0;
+        const width = parseIntOrNull(div.querySelector('.watermark-width').value) ?? 120;
+        const height = parseIntOrNull(div.querySelector('.watermark-height').value) ?? 120;
+        const zOrder = parseIntOrNull(div.querySelector('.watermark-z-order').value) ?? 50;
         const fillMode = div.querySelector('.watermark-fill-mode').value || "FILL";
         
         if (imageUrl) {
@@ -3809,8 +3836,8 @@ function collectAudioInputs() {
             }
         } else {
             const streamUrl = div.querySelector('.audio-stream-url').value;
-            const volume = parseInt(div.querySelector('.audio-volume').value) || 100;
-            const repeat = parseInt(div.querySelector('.audio-repeat').value) || 1;
+            const volume = parseIntOrNull(div.querySelector('.audio-volume').value) ?? 100;
+            const repeat = parseIntOrNull(div.querySelector('.audio-repeat').value) ?? 1;
             
             if (streamUrl) {
                 audioInputs.push({
@@ -3833,11 +3860,11 @@ function collectVideoInputs() {
     
     videoInputDivs.forEach(div => {
         const type = div.querySelector('.video-input-type').value;
-        const x = parseInt(div.querySelector('.video-x').value) || 0;
-        const y = parseInt(div.querySelector('.video-y').value) || 0;
-        const width = parseInt(div.querySelector('.video-width').value) || 640;
-        const height = parseInt(div.querySelector('.video-height').value) || 360;
-        const zOrder = parseInt(div.querySelector('.video-z-order').value) || 2;
+        const x = parseIntOrNull(div.querySelector('.video-x').value) ?? 0;
+        const y = parseIntOrNull(div.querySelector('.video-y').value) ?? 0;
+        const width = parseIntOrNull(div.querySelector('.video-width').value) ?? 640;
+        const height = parseIntOrNull(div.querySelector('.video-height').value) ?? 360;
+        const zOrder = parseIntOrNull(div.querySelector('.video-z-order').value) ?? 2;
         
         if (type === 'rtc') {
             const channel = div.querySelector('.video-channel').value;
@@ -3860,7 +3887,7 @@ function collectVideoInputs() {
             }
         } else {
             const streamUrl = div.querySelector('.video-stream-url').value;
-            const repeat = parseInt(div.querySelector('.video-repeat').value) || 1;
+            const repeat = parseIntOrNull(div.querySelector('.video-repeat').value) ?? 1;
             
             if (streamUrl) {
                 videoInputs.push({
@@ -3921,6 +3948,26 @@ function validateCloudTranscodingConfig({ audioInputs, videoInputs, outputs, str
         return "When any output uses video mode RAW, exactly one video input is required.";
     }
 
+    // Documented value ranges
+    const outOf = (v, min, max) => typeof v === "number" && (v < min || v > max);
+    for (const input of videoInputs) {
+        const r = input.region || {};
+        if (outOf(r.x, 0, 1920) || outOf(r.y, 0, 1920) || outOf(r.width, 1, 1920) || outOf(r.height, 1, 1920)) {
+            return "Video input region x/y/width/height must be within 0-1920.";
+        }
+        if (outOf(r.zOrder, 0, 100)) return "Video input zOrder must be 0-100.";
+    }
+    for (const input of audioInputs) {
+        if (outOf(input.volume, 0, 200)) return "Audio input volume must be 0-200.";
+    }
+    for (const output of outputs) {
+        const v = output.videoOption || {};
+        if (outOf(v.width, 1, 1920) || outOf(v.height, 1, 1920)) return "Output video width/height must be at most 1920 (max 1920x1080).";
+        if (outOf(v.fps, 1, 30)) return "Output video fps must be 1-30.";
+        if (outOf(v.bitrate, 1, 10000)) return "Output video bitrate must be 1-10000 Kbps.";
+        if (output.streamUrl && v.codec === "VP8") return "VP8 is only supported for RTC outputs; use H264 or H265 for CDN outputs.";
+    }
+
     return null;
 }
 
@@ -3973,11 +4020,13 @@ function collectOutputs() {
                 outputs.push(output);
             }
         } else {
-            const streamUrl = div.querySelector('.output-stream-url').value;
+            // streamUrl is an array of 1-10 CDN URLs (comma or newline separated in the UI)
+            const streamUrls = div.querySelector('.output-stream-url').value
+                .split(/[\s,]+/).map(u => u.trim()).filter(Boolean).slice(0, 10);
             
-            if (streamUrl) {
+            if (streamUrls.length > 0) {
                 const output = {
-                    streamUrl: streamUrl,
+                    streamUrl: streamUrls,
                     audioOption: {
                         profileType: audioProfile
                     },
@@ -4003,6 +4052,110 @@ function collectOutputs() {
     return outputs;
 }
 
+// Parse a canvas color given as decimal (e.g. 16777215), #RRGGBB or 0xRRGGBB
+function parseCTColor(value) {
+    const v = (value || "").trim();
+    if (!v) return 0;
+    if (/^#|^0x/i.test(v)) {
+        const n = parseInt(v.replace(/^#/, "").replace(/^0x/i, ""), 16);
+        return isNaN(n) ? 0 : n;
+    }
+    const n = parseInt(v, 10);
+    return isNaN(n) ? 0 : n;
+}
+
+// Build the `transcoder` config shared by Acquire, Create, Update and Copy JSON.
+// Returns { transcoder, error }.
+function buildTranscoderConfig() {
+    const audioInputs = collectAudioInputs();
+    const videoInputs = collectVideoInputs();
+    if (audioInputs.length === 0 && videoInputs.length === 0) {
+        return { transcoder: null, error: "At least one audio or video input is required" };
+    }
+
+    const streamProcessMode = document.getElementById("ct-stream-mode").value || "mix";
+    const outputs = collectOutputs();
+    const configValidationError = validateCloudTranscodingConfig({
+        audioInputs,
+        videoInputs,
+        outputs,
+        streamProcessMode
+    });
+    if (configValidationError) {
+        return { transcoder: null, error: configValidationError };
+    }
+
+    const idleTimeout = parseIntOrNull(document.getElementById("ct-idle-timeout").value) ?? 300;
+    const canvasWidth = parseIntOrNull(document.getElementById("ct-canvas-width").value) ?? 1280;
+    const canvasHeight = parseIntOrNull(document.getElementById("ct-canvas-height").value) ?? 720;
+    const canvasBgImage = document.getElementById("ct-canvas-bg-image").value.trim();
+    const canvasFillMode = document.getElementById("ct-canvas-fill-mode").value || "FILL";
+
+    if (idleTimeout < 1 || idleTimeout > 86400) {
+        return { transcoder: null, error: "Idle timeout must be 1-86400 seconds" };
+    }
+    if (canvasWidth < 1 || canvasWidth > 1920 || canvasHeight < 1 || canvasHeight > 1920) {
+        return { transcoder: null, error: "Canvas width and height must be 1-1920" };
+    }
+
+    const transcoder = { idleTimeout };
+    if (streamProcessMode !== "mix") {
+        transcoder.streamProcessMode = streamProcessMode;
+    }
+    if (audioInputs.length > 0) transcoder.audioInputs = audioInputs;
+    if (videoInputs.length > 0) transcoder.videoInputs = videoInputs;
+
+    transcoder.canvas = {
+        width: canvasWidth,
+        height: canvasHeight,
+        color: parseCTColor(document.getElementById("ct-canvas-color").value)
+    };
+    if (canvasBgImage) {
+        transcoder.canvas.backgroundImage = canvasBgImage;
+        transcoder.canvas.fillMode = canvasFillMode;
+    }
+
+    // Field name per Agora docs is `waterMarks` (capital M)
+    const waterMarks = collectWatermarks();
+    if (waterMarks.length > 0) transcoder.waterMarks = waterMarks;
+
+    transcoder.outputs = outputs;
+    return { transcoder, error: null };
+}
+
+function cloudTranscoderServices(transcoder) {
+    return {
+        cloudTranscoder: {
+            serviceType: "cloudTranscoderV2",
+            config: { transcoder }
+        }
+    };
+}
+
+function getCTBuilderToken() {
+    return document.getElementById("ct-builder-token").value.trim() || transcodingBuilderToken;
+}
+
+function renderCTInfo(result, fallbackStatus) {
+    document.getElementById("ct-info").innerHTML = `
+        <div class="modern-panel p-2">
+            <p class="font-semibold">Task ID: ${escapeHtml(result.taskId)}</p>
+            <p class="text-sm text-gray-400">Status: ${escapeHtml(result.status || fallbackStatus)}</p>
+            <p class="text-sm text-gray-400">Created: ${result.createTs ? new Date(result.createTs * 1000).toLocaleString() : "N/A"}</p>
+            ${result.sequenceId !== undefined ? `<p class="text-sm text-gray-400">Sequence ID: ${escapeHtml(result.sequenceId)}</p>` : ""}
+        </div>
+    `;
+}
+
+// Next sequenceId to use for Update. Must be strictly greater than the task's current one.
+let transcodingSequenceId = 1;
+function syncTranscodingSequence(result) {
+    const current = Number(result && result.sequenceId);
+    if (!isNaN(current) && result.sequenceId !== undefined && result.sequenceId !== null) {
+        transcodingSequenceId = Math.max(transcodingSequenceId, current + 1);
+    }
+}
+
 async function acquireTranscoding() {
     try {
         validateCredentials();
@@ -4010,91 +4163,28 @@ async function acquireTranscoding() {
         showPopup(error.message);
         return;
     }
-    
-    // Collect audio and video inputs
-    const audioInputs = collectAudioInputs();
-    const videoInputs = collectVideoInputs();
-    
-    if (audioInputs.length === 0 && videoInputs.length === 0) {
-        showPopup("At least one audio or video input is required");
+
+    const { transcoder, error } = buildTranscoderConfig();
+    if (error) {
+        showPopup(error);
         return;
     }
-    
-    // Get instanceId - use saved one from acquire, or from input, or generate new
-    const instanceId = transcodingInstanceId || document.getElementById("ct-instance-id").value || `instance_${Date.now()}`;
-    
-    const streamProcessMode = document.getElementById("ct-stream-mode").value || null;
-    const idleTimeout = parseInt(document.getElementById("ct-idle-timeout").value) || 300;
-    const canvasWidth = parseInt(document.getElementById("ct-canvas-width").value) || 1280;
-    const canvasHeight = parseInt(document.getElementById("ct-canvas-height").value) || 720;
-    const canvasColor = document.getElementById("ct-canvas-color").value || "0";
-    const canvasBgImage = document.getElementById("ct-canvas-bg-image").value || null;
-    const canvasFillMode = document.getElementById("ct-canvas-fill-mode").value || "FILL";
-    
+
+    // The Instance ID field wins; otherwise generate one. Pattern: ^[A-Za-z0-9_-]+$, max 64 chars.
+    const instanceId = document.getElementById("ct-instance-id").value.trim() || `instance_${Date.now()}`;
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(instanceId)) {
+        showPopup("Instance ID may only contain letters, digits, '-' and '_' (max 64 characters)");
+        return;
+    }
+
     const responseEl = document.getElementById("ct-response");
     responseEl.textContent = "Acquiring builder token...";
-    
-    // Build request body - Acquire uses camelCase instanceId
+
     const body = {
         instanceId: instanceId,
-        services: {
-            cloudTranscoder: {
-                serviceType: "cloudTranscoderV2",
-                config: {
-                    transcoder: {
-                        idleTimeout: idleTimeout
-                    }
-                }
-            }
-        }
+        services: cloudTranscoderServices(transcoder)
     };
-    
-    if (streamProcessMode && streamProcessMode !== "mix") {
-        body.services.cloudTranscoder.config.transcoder.streamProcessMode = streamProcessMode;
-    }
-    
-    // Add audio inputs if any
-    if (audioInputs.length > 0) {
-        body.services.cloudTranscoder.config.transcoder.audioInputs = audioInputs;
-    }
-    
-    // Add video inputs if any
-    if (videoInputs.length > 0) {
-        body.services.cloudTranscoder.config.transcoder.videoInputs = videoInputs;
-    }
-    
-    // Canvas
-    body.services.cloudTranscoder.config.transcoder.canvas = {
-        width: canvasWidth,
-        height: canvasHeight,
-        color: parseInt(canvasColor) || 0
-    };
-    if (canvasBgImage) {
-        body.services.cloudTranscoder.config.transcoder.canvas.backgroundImage = canvasBgImage;
-        body.services.cloudTranscoder.config.transcoder.canvas.fillMode = canvasFillMode;
-    }
-    
-    // Collect watermarks
-    const watermarks = collectWatermarks();
-    if (watermarks.length > 0) {
-        body.services.cloudTranscoder.config.transcoder.watermarks = watermarks;
-    }
-    
-    // Collect outputs
-    const outputs = collectOutputs();
-    const configValidationError = validateCloudTranscodingConfig({
-        audioInputs,
-        videoInputs,
-        outputs,
-        streamProcessMode: streamProcessMode || "mix"
-    });
-    if (configValidationError) {
-        showPopup(configValidationError);
-        return;
-    }
-    
-    body.services.cloudTranscoder.config.transcoder.outputs = outputs;
-    
+
     try {
         const response = await proxyFetch(`https://api.sd-rtn.com/v1/projects/${appid}/rtsc/cloud-transcoder/builderTokens`, {
             method: "POST",
@@ -4104,20 +4194,16 @@ async function acquireTranscoding() {
             },
             body: JSON.stringify(body)
         });
-        
-        if (!response.ok) {
-            const errorText = await response.text();
-            throw new Error(`HTTP ${response.status}: ${errorText}`);
-        }
-        
+
+        await ensureOk(response);
         const result = await response.json();
         responseEl.textContent = JSON.stringify(result, null, 2);
-        
+
         if (result.tokenName) {
             transcodingBuilderToken = result.tokenName;
-            transcodingInstanceId = instanceId; // Save instanceId for reuse
+            transcodingInstanceId = instanceId;
             document.getElementById("ct-builder-token").value = result.tokenName;
-            document.getElementById("ct-instance-id").value = instanceId; // Update UI with the instanceId used
+            document.getElementById("ct-instance-id").value = instanceId;
             showPopup("Builder token acquired! Create the task within 2 seconds (token valid up to 5 minutes).");
         } else {
             showPopup(`Error: ${result.message || "Failed to acquire builder token"}`);
@@ -4135,107 +4221,27 @@ async function createTranscoding() {
         showPopup(error.message);
         return;
     }
-    
-    // Get builder token (required)
-    const builderTokenInput = document.getElementById("ct-builder-token").value;
-    const builderToken = builderTokenInput || transcodingBuilderToken;
+
+    const builderToken = getCTBuilderToken();
     if (!builderToken) {
         showPopup("Builder Token is required. Please click 'Acquire' first to get a builder token.");
         return;
     }
-    
-    // Collect audio and video inputs
-    const audioInputs = collectAudioInputs();
-    const videoInputs = collectVideoInputs();
-    
-    if (audioInputs.length === 0 && videoInputs.length === 0) {
-        showPopup("At least one audio or video input is required");
-        return;
-    }
-    
-    const streamProcessMode = document.getElementById("ct-stream-mode").value || "mix";
 
-    // Collect outputs
-    const outputs = collectOutputs();
-    const configValidationError = validateCloudTranscodingConfig({
-        audioInputs,
-        videoInputs,
-        outputs,
-        streamProcessMode
-    });
-    if (configValidationError) {
-        showPopup(configValidationError);
+    const { transcoder, error } = buildTranscoderConfig();
+    if (error) {
+        showPopup(error);
         return;
     }
-    
-    // Get transcoder settings
-    const idleTimeout = parseInt(document.getElementById("ct-idle-timeout").value) || 300;
-    
-    // Get canvas settings
-    const canvasWidth = parseInt(document.getElementById("ct-canvas-width").value) || 1280;
-    const canvasHeight = parseInt(document.getElementById("ct-canvas-height").value) || 720;
-    const canvasColor = document.getElementById("ct-canvas-color").value || "0";
-    const canvasBgImage = document.getElementById("ct-canvas-bg-image").value || null;
-    const canvasFillMode = document.getElementById("ct-canvas-fill-mode").value || "FILL";
-    
+
     const responseEl = document.getElementById("ct-response");
     responseEl.textContent = "Creating transcoding task...";
-    
-    // Build the full request body according to API spec
-    // Note: Create endpoint does NOT include instance_id in the body
-    const body = {
-        services: {
-            cloudTranscoder: {
-                serviceType: "cloudTranscoderV2",
-                config: {
-                    transcoder: {
-                        idleTimeout: idleTimeout
-                    }
-                }
-            }
-        }
-    };
-    
-    // Add stream process mode if not mix
-    if (streamProcessMode !== "mix") {
-        body.services.cloudTranscoder.config.transcoder.streamProcessMode = streamProcessMode;
-    }
-    
-    // Add audio inputs if any
-    if (audioInputs.length > 0) {
-        body.services.cloudTranscoder.config.transcoder.audioInputs = audioInputs;
-    }
-    
-    // Add video inputs if any
-    if (videoInputs.length > 0) {
-        body.services.cloudTranscoder.config.transcoder.videoInputs = videoInputs;
-    }
-    
-    // Build canvas
-    body.services.cloudTranscoder.config.transcoder.canvas = {
-        width: canvasWidth,
-        height: canvasHeight,
-        color: parseInt(canvasColor) || 0
-    };
-    if (canvasBgImage) {
-        body.services.cloudTranscoder.config.transcoder.canvas.backgroundImage = canvasBgImage;
-        body.services.cloudTranscoder.config.transcoder.canvas.fillMode = canvasFillMode;
-    }
-    
-    // Collect watermarks
-    const watermarks = collectWatermarks();
-    if (watermarks.length > 0) {
-        body.services.cloudTranscoder.config.transcoder.watermarks = watermarks;
-    }
-    
-    // Use outputs collected earlier (already validated)
-    body.services.cloudTranscoder.config.transcoder.outputs = outputs;
-    
+
+    // Create does NOT include instanceId in the body
+    const body = { services: cloudTranscoderServices(transcoder) };
+
     try {
         const url = `https://api.sd-rtn.com/v1/projects/${appid}/rtsc/cloud-transcoder/tasks?builderToken=${encodeURIComponent(builderToken)}`;
-        console.log("Creating transcoding task:", url);
-        console.log("Request body:", JSON.stringify(body, null, 2));
-        
         const response = await proxyFetch(url, {
             method: "POST",
             headers: {
@@ -4244,26 +4250,17 @@ async function createTranscoding() {
             },
             body: JSON.stringify(body)
         });
-        
-        if (!response.ok) {
-            const errorText = await response.text();
-            throw new Error(`HTTP ${response.status}: ${errorText}`);
-        }
-        
+
+        await ensureOk(response);
         const result = await response.json();
         responseEl.textContent = JSON.stringify(result, null, 2);
-        
+
         if (result.taskId) {
             transcodingTaskId = result.taskId;
-            transcodingSequenceId = 0;
+            transcodingSequenceId = 1;
+            syncTranscodingSequence(result);
             document.getElementById("ct-task-id").value = result.taskId;
-            document.getElementById("ct-info").innerHTML = `
-                <div class="modern-panel p-2">
-                    <p class="font-semibold">Task ID: ${result.taskId}</p>
-                    <p class="text-sm text-gray-400">Status: ${result.status || "CREATED"}</p>
-                    <p class="text-sm text-gray-400">Created: ${result.createTs ? new Date(result.createTs * 1000).toLocaleString() : "N/A"}</p>
-                </div>
-            `;
+            renderCTInfo(result, "CREATED");
             showPopup("Transcoding task created successfully!");
         } else {
             showPopup(`Error: ${result.message || "Failed to create transcoding task"}`);
@@ -4275,10 +4272,16 @@ async function createTranscoding() {
 }
 
 async function queryTranscoding() {
-    const taskIdInput = document.getElementById("ct-task-id").value;
-    const builderTokenInput = document.getElementById("ct-builder-token").value;
-    const builderToken = builderTokenInput || transcodingBuilderToken;
-    
+    try {
+        validateCredentials();
+    } catch (error) {
+        showPopup(error.message);
+        return;
+    }
+
+    const taskIdInput = document.getElementById("ct-task-id").value.trim();
+    const builderToken = getCTBuilderToken();
+
     if (!taskIdInput) {
         showPopup("Task ID is required for Query");
         return;
@@ -4287,38 +4290,39 @@ async function queryTranscoding() {
         showPopup("Builder Token is required for Query");
         return;
     }
-    
+
     const responseEl = document.getElementById("ct-response");
     responseEl.textContent = "Querying transcoding task...";
-    
+
     try {
-        const response = await proxyFetch(`https://api.sd-rtn.com/v1/projects/${appid}/rtsc/cloud-transcoder/tasks/${taskIdInput}?builderToken=${encodeURIComponent(builderToken)}`, {
+        const response = await proxyFetch(`https://api.sd-rtn.com/v1/projects/${appid}/rtsc/cloud-transcoder/tasks/${encodeURIComponent(taskIdInput)}?builderToken=${encodeURIComponent(builderToken)}`, {
             method: "GET",
             headers: {
                 "Content-Type": "application/json",
                 "Authorization": getAuthHeaders()
             }
         });
-        const result = await response.json();
-        responseEl.textContent = JSON.stringify(result, null, 2);
-        
+        const result = (await readResponseBody(response)) || {};
+        responseEl.textContent = typeof result === "string" ? result : JSON.stringify(result, null, 2);
+
         if (!response.ok) {
-            document.getElementById("ct-info").innerHTML = `<p class="text-sm text-red-400">Query failed: ${result.message || response.status}</p>`;
-            showPopup(`Query failed: ${result.message || response.status}`);
+            const msg = result.message || response.status;
+            document.getElementById("ct-info").innerHTML = `<p class="text-sm text-red-400">Query failed: ${escapeHtml(msg)}</p>`;
+            showPopup(`Query failed: ${msg}`);
             return;
         }
-        
+
         if (result.taskId) {
-            document.getElementById("ct-info").innerHTML = `
-                <div class="modern-panel p-2">
-                    <p class="font-semibold">Task ID: ${result.taskId}</p>
-                    <p class="text-sm text-gray-400">Status: ${result.status || "Unknown"}</p>
-                    <p class="text-sm text-gray-400">Created: ${result.createTs ? new Date(result.createTs * 1000).toLocaleString() : "N/A"}</p>
-                </div>
-            `;
+            if (taskIdInput !== transcodingTaskId) {
+                // Querying a different task: start sequencing from what the server reports
+                transcodingTaskId = taskIdInput;
+                transcodingSequenceId = 1;
+            }
+            syncTranscodingSequence(result);
+            renderCTInfo(result, "Unknown");
             showPopup("Query completed!");
         } else {
-            document.getElementById("ct-info").innerHTML = `<p class="text-sm text-gray-400">${result.message || "Unexpected response (no taskId)"}</p>`;
+            document.getElementById("ct-info").innerHTML = `<p class="text-sm text-gray-400">${escapeHtml(result.message || "Unexpected response (no taskId)")}</p>`;
             showPopup(result.message || "Unexpected query response");
         }
     } catch (error) {
@@ -4327,13 +4331,17 @@ async function queryTranscoding() {
     }
 }
 
-let transcodingSequenceId = 0;
-
 async function updateTranscoding() {
-    const idInput = document.getElementById("ct-task-id").value;
-    const builderTokenInput = document.getElementById("ct-builder-token").value;
-    const builderToken = builderTokenInput || transcodingBuilderToken;
-    
+    try {
+        validateCredentials();
+    } catch (error) {
+        showPopup(error.message);
+        return;
+    }
+
+    const idInput = document.getElementById("ct-task-id").value.trim();
+    const builderToken = getCTBuilderToken();
+
     if (!idInput) {
         showPopup("Task ID is required for Update");
         return;
@@ -4342,96 +4350,31 @@ async function updateTranscoding() {
         showPopup("Builder Token is required for Update");
         return;
     }
-    
-    // First update uses sequenceId 0 per Agora docs
-    const sequenceId = transcodingSequenceId;
-    transcodingSequenceId++;
-    const updateMask = "services.cloudTranscoder.config";
-    
-    // Collect audio and video inputs
-    const audioInputs = collectAudioInputs();
-    const videoInputs = collectVideoInputs();
-    
-    if (audioInputs.length === 0 && videoInputs.length === 0) {
-        showPopup("At least one audio or video input is required");
-        return;
-    }
-    
-    const streamProcessMode = document.getElementById("ct-stream-mode").value || "mix";
 
-    // Collect outputs
-    const outputs = collectOutputs();
-    const configValidationError = validateCloudTranscodingConfig({
-        audioInputs,
-        videoInputs,
-        outputs,
-        streamProcessMode
-    });
-    if (configValidationError) {
-        showPopup(configValidationError);
+    const { transcoder, error } = buildTranscoderConfig();
+    if (error) {
+        showPopup(error);
         return;
     }
-    
-    const idleTimeout = parseInt(document.getElementById("ct-idle-timeout").value) || 300;
-    const canvasWidth = parseInt(document.getElementById("ct-canvas-width").value) || 1280;
-    const canvasHeight = parseInt(document.getElementById("ct-canvas-height").value) || 720;
-    const canvasColor = document.getElementById("ct-canvas-color").value || "0";
-    const canvasBgImage = document.getElementById("ct-canvas-bg-image").value || null;
-    const canvasFillMode = document.getElementById("ct-canvas-fill-mode").value || "FILL";
-    
+
+    if (idInput !== transcodingTaskId) {
+        // Different task than the one we created/queried: Query first so sequenceId is correct
+        transcodingTaskId = idInput;
+        transcodingSequenceId = 1;
+    }
+    const sequenceId = transcodingSequenceId;
+    // The only allowed updateMask value
+    const updateMask = "services.cloudTranscoder.config";
+
     const responseEl = document.getElementById("ct-response");
     responseEl.textContent = "Updating transcoding task...";
-    
-    // Build full config (Update requires all fields from Create)
-    // Note: Update endpoint does NOT include instance_id in the body (same as Create)
-    const body = {
-        services: {
-            cloudTranscoder: {
-                serviceType: "cloudTranscoderV2",
-                config: {
-                    transcoder: {
-                        idleTimeout: idleTimeout
-                    }
-                }
-            }
-        }
-    };
-    
-    if (streamProcessMode && streamProcessMode !== "mix") {
-        body.services.cloudTranscoder.config.transcoder.streamProcessMode = streamProcessMode;
-    }
-    
-    // Add audio inputs if any
-    if (audioInputs.length > 0) {
-        body.services.cloudTranscoder.config.transcoder.audioInputs = audioInputs;
-    }
-    
-    // Add video inputs if any
-    if (videoInputs.length > 0) {
-        body.services.cloudTranscoder.config.transcoder.videoInputs = videoInputs;
-    }
-    
-    body.services.cloudTranscoder.config.transcoder.canvas = {
-        width: canvasWidth,
-        height: canvasHeight,
-        color: parseInt(canvasColor) || 0
-    };
-    if (canvasBgImage) {
-        body.services.cloudTranscoder.config.transcoder.canvas.backgroundImage = canvasBgImage;
-        body.services.cloudTranscoder.config.transcoder.canvas.fillMode = canvasFillMode;
-    }
-    
-    // Collect watermarks
-    const watermarks = collectWatermarks();
-    if (watermarks.length > 0) {
-        body.services.cloudTranscoder.config.transcoder.watermarks = watermarks;
-    }
-    
-    // Use outputs collected earlier
-    body.services.cloudTranscoder.config.transcoder.outputs = outputs;
-    
+
+    // Update sends the full config (no instanceId). Per docs only rtc audio/video inputs,
+    // video input regions, and output audioOption/videoOption may actually change.
+    const body = { services: cloudTranscoderServices(transcoder) };
+
     try {
-        const url = `https://api.sd-rtn.com/v1/projects/${appid}/rtsc/cloud-transcoder/tasks/${idInput}?builderToken=${encodeURIComponent(builderToken)}&sequenceId=${sequenceId}&updateMask=${encodeURIComponent(updateMask)}`;
+        const url = `https://api.sd-rtn.com/v1/projects/${appid}/rtsc/cloud-transcoder/tasks/${encodeURIComponent(idInput)}?builderToken=${encodeURIComponent(builderToken)}&sequenceId=${sequenceId}&updateMask=${encodeURIComponent(updateMask)}`;
         const response = await proxyFetch(url, {
             method: "PATCH",
             headers: {
@@ -4440,32 +4383,37 @@ async function updateTranscoding() {
             },
             body: JSON.stringify(body)
         });
-        
-        if (!response.ok) {
-            const errorText = await response.text();
-            throw new Error(`HTTP ${response.status}: ${errorText}`);
-        }
-        
-        // Update returns empty body on success (2XX)
-        if (response.status >= 200 && response.status < 300) {
-            responseEl.textContent = "Update successful (empty response body)";
-            showPopup("Transcoding task updated successfully!");
-        } else {
-            const result = await response.json();
+
+        await ensureOk(response);
+        transcodingSequenceId = sequenceId + 1;
+
+        // 200 returns the task (taskId, status, sequenceId, ...)
+        const result = await readResponseBody(response);
+        if (result && typeof result === "object") {
             responseEl.textContent = JSON.stringify(result, null, 2);
-            showPopup(`Error: ${result.message || "Update failed"}`);
+            syncTranscodingSequence(result);
+            if (result.taskId) renderCTInfo(result, "Unknown");
+        } else {
+            responseEl.textContent = result || `Update successful (sequenceId ${sequenceId})`;
         }
+        showPopup("Transcoding task updated successfully!");
     } catch (error) {
-        responseEl.textContent = `Error: ${error.message}`;
+        responseEl.textContent = `Error: ${error.message}\n\nHint: if the error mentions sequenceId, click Query first to sync it.`;
         showPopup(`Error: ${error.message}`);
     }
 }
 
 async function destroyTranscoding() {
-    const idInput = document.getElementById("ct-task-id").value;
-    const builderTokenInput = document.getElementById("ct-builder-token").value;
-    const builderToken = builderTokenInput || transcodingBuilderToken;
-    
+    try {
+        validateCredentials();
+    } catch (error) {
+        showPopup(error.message);
+        return;
+    }
+
+    const idInput = document.getElementById("ct-task-id").value.trim();
+    const builderToken = getCTBuilderToken();
+
     if (!idInput) {
         showPopup("Task ID is required for Destroy");
         return;
@@ -4474,12 +4422,12 @@ async function destroyTranscoding() {
         showPopup("Builder Token is required for Destroy");
         return;
     }
-    
+
     const responseEl = document.getElementById("ct-response");
     responseEl.textContent = "Destroying transcoding task...";
-    
+
     try {
-        const url = `https://api.sd-rtn.com/v1/projects/${appid}/rtsc/cloud-transcoder/tasks/${idInput}?builderToken=${encodeURIComponent(builderToken)}`;
+        const url = `https://api.sd-rtn.com/v1/projects/${appid}/rtsc/cloud-transcoder/tasks/${encodeURIComponent(idInput)}?builderToken=${encodeURIComponent(builderToken)}`;
         const response = await proxyFetch(url, {
             method: "DELETE",
             headers: {
@@ -4487,30 +4435,21 @@ async function destroyTranscoding() {
                 "Authorization": getAuthHeaders()
             }
         });
-        
-        if (!response.ok) {
-            const errorText = await response.text();
-            throw new Error(`HTTP ${response.status}: ${errorText}`);
+
+        await ensureOk(response);
+        const result = await readResponseBody(response);
+        const shown = result === null ? "" : (typeof result === "string" ? result : JSON.stringify(result, null, 2));
+
+        if (response.status === 206) {
+            // Still processing: the task is not gone yet. Poll Query with backoff.
+            responseEl.textContent = `206 Partial Content: the task is still being destroyed. Click Query in a few seconds to confirm.\n\n${shown}`;
+            showPopup("Destroy accepted but still processing. Query again shortly to confirm.");
+            return;
         }
-        
-        // Handle empty response body (200 OK with empty body or 204 No Content)
-        const responseText = await response.text();
-        let result = {};
-        
-        if (responseText && responseText.trim() !== "") {
-            try {
-                result = JSON.parse(responseText);
-        responseEl.textContent = JSON.stringify(result, null, 2);
-            } catch (e) {
-                responseEl.textContent = responseText;
-            }
-        } else {
-            // Empty response body - success
-            responseEl.textContent = `Transcoding task destroyed successfully (${response.status} ${response.status === 200 ? 'OK' : 'No Content'})`;
-        }
-        
+
+        responseEl.textContent = shown || `Transcoding task destroyed successfully (${response.status})`;
         transcodingTaskId = null;
-        transcodingSequenceId = 0;
+        transcodingSequenceId = 1;
         document.getElementById("ct-info").innerHTML = '<p class="text-sm text-gray-400">Transcoding information will appear here</p>';
         showPopup("Transcoding task destroyed successfully!");
     } catch (error) {
@@ -5191,13 +5130,11 @@ async function generateToken(service) {
             const parsedUid = (uidInput && uidInput.toString().trim() !== "") ? parseInt(uidInput) : NaN;
             uid = !isNaN(parsedUid) ? parsedUid : 0;
 
-            // Determine role: publisher for Media Push host, subscriber for others
-            role = (service === "mps") ? RtcRole.PUBLISHER : RtcRole.SUBSCRIBER;
+            // Media Pull's cloud player publishes into the channel, so it needs the publisher role
+            role = (service === "mps" || service === "mp") ? RtcRole.PUBLISHER : RtcRole.SUBSCRIBER;
 
             const tokenMap = {
-                mp: "mp-token",
-                mps: "mps-token",
-                mg: "mg-token"
+                mp: "mp-token"
             };
             tokenFieldId = tokenMap[service];
         }
@@ -5317,110 +5254,35 @@ function copyResponseToClipboard(responseId) {
 // Cloud Transcoding Copy JSON Functions
 function copyCTCreateJSON() {
     try {
-        const audioInputs = collectAudioInputs();
-        const videoInputs = collectVideoInputs();
-        const outputs = collectOutputs();
-        const streamProcessMode = document.getElementById("ct-stream-mode").value || "mix";
-        const idleTimeout = parseInt(document.getElementById("ct-idle-timeout").value) || 300;
-        const canvasWidth = parseInt(document.getElementById("ct-canvas-width").value) || 1280;
-        const canvasHeight = parseInt(document.getElementById("ct-canvas-height").value) || 720;
-        const canvasColor = document.getElementById("ct-canvas-color").value || "0";
-        const canvasBgImage = document.getElementById("ct-canvas-bg-image").value || null;
-        const canvasFillMode = document.getElementById("ct-canvas-fill-mode").value || "FILL";
-        
-        const body = {
-            services: {
-                cloudTranscoder: {
-                    serviceType: "cloudTranscoderV2",
-                    config: {
-                        transcoder: {
-                            idleTimeout: idleTimeout
-                        }
-                    }
-                }
-            }
-        };
-        
-        if (streamProcessMode !== "mix") {
-            body.services.cloudTranscoder.config.transcoder.streamProcessMode = streamProcessMode;
-        }
-        
-        if (audioInputs.length > 0) {
-            body.services.cloudTranscoder.config.transcoder.audioInputs = audioInputs;
-        }
-        
-        if (videoInputs.length > 0) {
-            body.services.cloudTranscoder.config.transcoder.videoInputs = videoInputs;
-        }
-        
-        body.services.cloudTranscoder.config.transcoder.canvas = {
-            width: canvasWidth,
-            height: canvasHeight,
-            color: parseInt(canvasColor) || 0
-        };
-        if (canvasBgImage) {
-            body.services.cloudTranscoder.config.transcoder.canvas.backgroundImage = canvasBgImage;
-            body.services.cloudTranscoder.config.transcoder.canvas.fillMode = canvasFillMode;
-        }
-        
-        // Collect watermarks
-        const watermarks = collectWatermarks();
-        if (watermarks.length > 0) {
-            body.services.cloudTranscoder.config.transcoder.watermarks = watermarks;
-        }
-        
-        body.services.cloudTranscoder.config.transcoder.outputs = outputs;
-
-        const configValidationError = validateCloudTranscodingConfig({
-            audioInputs,
-            videoInputs,
-            outputs,
-            streamProcessMode
-        });
-        if (configValidationError) {
-            showPopup(configValidationError);
+        const { transcoder, error } = buildTranscoderConfig();
+        if (error) {
+            showPopup(error);
             return;
         }
-        
-        showJSONModal('Cloud Transcoding Create Task JSON', body);
+        showJSONModal('Cloud Transcoding Create Task JSON', { services: cloudTranscoderServices(transcoder) });
     } catch (error) {
         showPopup(`Error showing JSON: ${error.message}`);
     }
 }
 
 function copyCTUpdateJSON() {
-    // Same as create for now (update requires full config)
-    copyCTCreateJSON();
+    try {
+        const { transcoder, error } = buildTranscoderConfig();
+        if (error) {
+            showPopup(error);
+            return;
+        }
+        const title = `Cloud Transcoding Update JSON (?sequenceId=${transcodingSequenceId}&updateMask=services.cloudTranscoder.config)`;
+        showJSONModal(title, { services: cloudTranscoderServices(transcoder) });
+    } catch (error) {
+        showPopup(`Error showing JSON: ${error.message}`);
+    }
 }
 
 // Media Pull Copy JSON Functions  
 function copyMPStartJSON() {
     try {
-        const url = document.getElementById("mp-url").value;
-        const channel = document.getElementById("mp-channel").value;
-        const uid = document.getElementById("mp-uid").value;
-        const token = document.getElementById("mp-token").value;
-        const repeatTime = document.getElementById("mp-repeat-time").value;
-        
-        const player = {
-            streamUrl: url,
-            channelName: channel,
-            name: `Player_${Date.now()}`,
-            uid: parseInt(uid) || 666
-        };
-        
-        if (token) player.token = token;
-        
-        // Add repeatTime if provided (optional, default is 1)
-        if (repeatTime) {
-            const repeatTimeInt = parseInt(repeatTime);
-            if (repeatTimeInt !== 0) {  // Cannot be 0
-                player.repeatTime = repeatTimeInt;
-            }
-        }
-        
-        const body = { player };
-        showJSONModal('Media Pull Start JSON', body);
+        showJSONModal('Media Pull Start JSON', buildMediaPullStartBody());
     } catch (error) {
         showPopup(`Error showing JSON: ${error.message}`);
     }
@@ -5428,17 +5290,8 @@ function copyMPStartJSON() {
 
 function copyMPUpdateJSON() {
     try {
-        const player = {
-            streamUrl: document.getElementById("mp-stream-url").value,
-            audioOptions: {
-                volume: parseInt(document.getElementById("mp-volume").value) || 100
-            },
-            isPause: document.getElementById("mp-is-pause").checked,
-            seekPosition: parseInt(document.getElementById("mp-seek-position").value) || 0
-        };
-        
-        const body = { player };
-        showJSONModal('Media Pull Update JSON', body);
+        const playerId = document.getElementById("mp-player-id").value.trim();
+        showJSONModal('Media Pull Update JSON', buildMediaPullUpdateBody(playerId));
     } catch (error) {
         showPopup(`Error showing JSON: ${error.message}`);
     }
@@ -5447,139 +5300,10 @@ function copyMPUpdateJSON() {
 // Media Push Copy JSON Functions
 function copyMPushStartJSON() {
     try {
-        const mode = document.getElementById("mps-mode").value;
-        const channel = document.getElementById("mps-channel").value;
-        const name = document.getElementById("mps-name").value;
-        const uid = document.getElementById("mps-uid").value || "444";
-        const token = document.getElementById("mps-token").value;
-        const destination = document.getElementById("mps-destination").value;
-        const regionHintIp = document.getElementById("mps-region-hint-ip").value;
-        const idleTimeout = document.getElementById("mps-idle-timeout").value;
-        const jitterBufferSizeMs = document.getElementById("mps-jitter-buffer").value;
-        
-        // Build RTMP URL based on destination
-        let rtmpUrl = "";
-        if (destination === "facebook") {
-            const fbUrl = document.getElementById("mps-fb-url").value;
-            const fbKey = document.getElementById("mps-fb-key").value;
-            if (fbUrl && fbKey) {
-                rtmpUrl = fbUrl + "/" + fbKey;
-            }
-        } else if (destination === "youtube") {
-            const ytUrl = document.getElementById("mps-yt-url").value;
-            const ytKey = document.getElementById("mps-yt-key").value;
-            if (ytUrl && ytKey) {
-                rtmpUrl = ytUrl + "/" + ytKey;
-            }
-        } else if (destination === "custom") {
-            const customUrl = document.getElementById("mps-custom-url").value;
-            const customKey = document.getElementById("mps-custom-key").value;
-            if (customUrl && customKey) {
-                rtmpUrl = customUrl + "/" + customKey;
-            }
-        }
-        
-        const body = {
-            converter: {
-                rtmpUrl: rtmpUrl
-            }
-        };
-        
-        // Add optional name
-        if (name) {
-            body.converter.name = name;
-        } else {
-            body.converter.name = `Converter_${Date.now()}`;
-        }
-        
-        // Add optional fields
-        if (idleTimeout) {
-            body.converter.idleTimeout = parseInt(idleTimeout);
-        }
-        if (jitterBufferSizeMs) {
-            const jitter = parseInt(jitterBufferSizeMs);
-            if (jitter >= 0 && jitter <= 1000) {
-                body.converter.jitterBufferSizeMs = jitter;
-            }
-        }
-        
-        if (mode === "raw") {
-            // Non-transcoded mode (rawOptions)
-            body.converter.rawOptions = {
-                rtcChannel: channel,
-                rtcStreamUid: uid ? parseInt(uid) : 0
-            };
-            if (token) body.converter.rawOptions.rtcToken = token;
-        } else {
-            // Transcoded mode (transcodeOptions)
-            const canvasWidth = parseInt(document.getElementById("mps-canvas-width").value) || 640;
-            const canvasHeight = parseInt(document.getElementById("mps-canvas-height").value) || 360;
-            const videoBitrate = parseInt(document.getElementById("mps-video-bitrate").value) || 800;
-            const videoFramerate = parseInt(document.getElementById("mps-video-framerate").value) || 15;
-            const audioCodecProfile = document.getElementById("mps-audio-codec-profile").value;
-            const audioSampleRate = parseInt(document.getElementById("mps-audio-sample-rate").value) || 48000;
-            const audioBitrate = parseInt(document.getElementById("mps-audio-bitrate").value) || 48;
-            const audioChannels = parseInt(document.getElementById("mps-audio-channels").value) || 1;
-            
-            body.converter.transcodeOptions = {
-                rtcChannel: channel,
-                audioOptions: {
-                    codecProfile: audioCodecProfile,
-                    sampleRate: audioSampleRate,
-                    bitrate: audioBitrate,
-                    audioChannels: audioChannels
-                },
-                videoOptions: {
-                    canvas: { width: canvasWidth, height: canvasHeight },
-                    bitrate: videoBitrate,
-                    frameRate: videoFramerate,
-                    codec: document.getElementById("mps-video-codec").value,
-                    codecProfile: document.getElementById("mps-video-codec-profile").value
-                }
-            };
-            
-            if (token) body.converter.transcodeOptions.rtcToken = token;
-            
-            const audioStreamUids = document.getElementById("mps-audio-stream-uids").value;
-            if (audioStreamUids) {
-                body.converter.transcodeOptions.audioOptions.rtcStreamUids = audioStreamUids.split(",").map(uid => parseInt(uid.trim())).filter(uid => !isNaN(uid));
-            }
-            
-            const layoutType = parseInt(document.getElementById("mps-layout-type").value) || 0;
-            if (layoutType === 1) {
-                body.converter.transcodeOptions.videoOptions.layoutType = 1;
-                const maxResolutionUid = document.getElementById("mps-vertical-max-uid").value;
-                if (maxResolutionUid) {
-                    body.converter.transcodeOptions.videoOptions.vertical = {
-                        maxResolutionUid: parseInt(maxResolutionUid),
-                        fillMode: document.getElementById("mps-vertical-fill-mode").value,
-                        refreshIntervalSec: parseInt(document.getElementById("mps-vertical-refresh").value) || 4
-                    };
-                }
-            } else if (uid) {
-                body.converter.transcodeOptions.videoOptions.layout = [{
-                    rtcStreamUid: parseInt(uid),
-                    region: { xPos: 0, yPos: 0, zIndex: 1, width: canvasWidth, height: canvasHeight }
-                }];
-            }
-            
-            const placeholderImage = document.getElementById("mps-placeholder-image").value;
-            if (placeholderImage) {
-                body.converter.transcodeOptions.videoOptions.defaultPlaceholderImageUrl = placeholderImage;
-            }
-            
-            const videoGop = document.getElementById("mps-video-gop").value;
-            if (videoGop) {
-                body.converter.transcodeOptions.videoOptions.gop = parseInt(videoGop);
-            }
-            
-            const canvasColor = document.getElementById("mps-canvas-color").value;
-            if (canvasColor) {
-                body.converter.transcodeOptions.videoOptions.canvas.color = parseInt(canvasColor.replace("#", ""), 16) || 0;
-            }
-        }
-        
-        showJSONModal('Media Push Start JSON', body);
+        const { body, regionHintIp, errors } = buildMediaPushStartBody();
+        if (errors.length) showPopup(`Note: ${errors.join("; ")}`);
+        const title = regionHintIp ? `Media Push Start JSON (?regionHintIp=${regionHintIp})` : 'Media Push Start JSON';
+        showJSONModal(title, body);
     } catch (error) {
         showPopup(`Error showing JSON: ${error.message}`);
     }
@@ -5587,131 +5311,17 @@ function copyMPushStartJSON() {
 
 function copyMPushUpdateJSON() {
     try {
-        const destination = document.getElementById("mps-destination").value;
-        
-        // Build RTMP URL based on destination
-        let rtmpUrl = "";
-        if (destination === "facebook") {
-            const fbUrl = document.getElementById("mps-fb-url").value;
-            const fbKey = document.getElementById("mps-fb-key").value;
-            if (fbUrl && fbKey) {
-                rtmpUrl = fbUrl + "/" + fbKey;
-            }
-        } else if (destination === "youtube") {
-            const ytUrl = document.getElementById("mps-yt-url").value;
-            const ytKey = document.getElementById("mps-yt-key").value;
-            if (ytUrl && ytKey) {
-                rtmpUrl = ytUrl + "/" + ytKey;
-            }
-        } else if (destination === "custom") {
-            const customUrl = document.getElementById("mps-custom-url").value;
-            const customKey = document.getElementById("mps-custom-key").value;
-            if (customUrl && customKey) {
-                rtmpUrl = customUrl + "/" + customKey;
-            }
-        }
-        
-        // Build update body - only include updateable fields
-        const body = {
-            converter: {}
-        };
-        
-        const fields = [];
-        
-        // RTMP URL is always updateable
-        if (rtmpUrl) {
-            body.converter.rtmpUrl = rtmpUrl;
-            fields.push("rtmpUrl");
-        }
-        
-        // Video options are updateable (but not codec/codecProfile)
-        const mode = document.getElementById("mps-mode").value;
-        if (mode === "transcoded") {
-            body.converter.transcodeOptions = {
-                videoOptions: {}
-            };
-            
-            const canvasWidth = document.getElementById("mps-canvas-width").value;
-            const canvasHeight = document.getElementById("mps-canvas-height").value;
-            const canvasColor = document.getElementById("mps-canvas-color").value;
-            
-            if (canvasWidth || canvasHeight || canvasColor) {
-                body.converter.transcodeOptions.videoOptions.canvas = {};
-                if (canvasWidth) body.converter.transcodeOptions.videoOptions.canvas.width = parseInt(canvasWidth);
-                if (canvasHeight) body.converter.transcodeOptions.videoOptions.canvas.height = parseInt(canvasHeight);
-                if (canvasColor) body.converter.transcodeOptions.videoOptions.canvas.color = parseInt(canvasColor.replace("#", ""), 16) || 0;
-                fields.push("transcodeOptions.videoOptions.canvas");
-            }
-            
-            const videoBitrate = document.getElementById("mps-video-bitrate").value;
-            const videoFramerate = document.getElementById("mps-video-framerate").value;
-            const videoGop = document.getElementById("mps-video-gop").value;
-            const placeholderImage = document.getElementById("mps-placeholder-image").value;
-            
-            if (videoBitrate) {
-                body.converter.transcodeOptions.videoOptions.bitrate = parseInt(videoBitrate);
-                fields.push("transcodeOptions.videoOptions.bitrate");
-            }
-            if (videoFramerate) {
-                body.converter.transcodeOptions.videoOptions.frameRate = parseInt(videoFramerate);
-                fields.push("transcodeOptions.videoOptions.frameRate");
-            }
-            if (videoGop) {
-                body.converter.transcodeOptions.videoOptions.gop = parseInt(videoGop);
-                fields.push("transcodeOptions.videoOptions.gop");
-            }
-            if (placeholderImage) {
-                body.converter.transcodeOptions.videoOptions.defaultPlaceholderImageUrl = placeholderImage;
-                fields.push("transcodeOptions.videoOptions.defaultPlaceholderImageUrl");
-            }
-            
-            // Vertical layout options (only for vertical layout)
-            const layoutType = parseInt(document.getElementById("mps-layout-type").value) || 0;
-            if (layoutType === 1) {
-                const maxResolutionUid = document.getElementById("mps-vertical-max-uid").value;
-                if (maxResolutionUid) {
-                    body.converter.transcodeOptions.videoOptions.vertical = {
-                        maxResolutionUid: parseInt(maxResolutionUid),
-                        fillMode: document.getElementById("mps-vertical-fill-mode").value,
-                        refreshIntervalSec: parseInt(document.getElementById("mps-vertical-refresh").value) || 4
-                    };
-                    fields.push("transcodeOptions.videoOptions.vertical");
-                }
-            }
-        }
-        
-        // Add fields parameter
-        if (fields.length > 0) {
-            body.fields = fields.join(",");
-        }
-        
+        const { body, errors } = buildMediaPushUpdateBody();
+        if (errors.length) showPopup(`Note: ${errors.join("; ")}`);
         showJSONModal('Media Push Update JSON', body);
     } catch (error) {
         showPopup(`Error showing JSON: ${error.message}`);
     }
 }
 
-// Media Gateway Copy JSON Functions
 function copyMGCreateKeyJSON() {
     try {
-        const channel = document.getElementById("mg-channel").value;
-        const uid = parseInt(document.getElementById("mg-uid").value) || 333;
-        const token = document.getElementById("mg-token").value;
-        const expiresAfter = parseInt(document.getElementById("mg-expires-after").value) || 0;
-        const templateId = document.getElementById("mg-template-id-create").value;
-        
-        const body = {
-            settings: {
-                channel: channel,
-                uid: uid
-            },
-            expiresAfter: expiresAfter
-        };
-        
-        if (token) body.settings.token = token;
-        if (templateId) body.templateId = templateId;
-        
-        showJSONModal('Media Gateway Create Stream Key JSON', body);
+        showJSONModal('Media Gateway Create Stream Key JSON', buildMediaGatewayStreamKeyBody());
     } catch (error) {
         showPopup(`Error showing JSON: ${error.message}`);
     }
@@ -5719,52 +5329,22 @@ function copyMGCreateKeyJSON() {
 
 function copyMGCreateTemplateJSON() {
     try {
-        const templateId = document.getElementById("mg-template-id").value;
-        
-        const body = {};
-        
-        // Video transcoding
-        const videoEnabled = document.getElementById("mg-tmpl-video-enabled").checked;
-        if (videoEnabled) {
-            body.video = {
-                codec: document.getElementById("mg-tmpl-video-codec").value || "h264",
-                width: parseInt(document.getElementById("mg-tmpl-video-width").value) || 1280,
-                height: parseInt(document.getElementById("mg-tmpl-video-height").value) || 720,
-                framerate: parseInt(document.getElementById("mg-tmpl-video-framerate").value) || 30,
-                bitrate: parseInt(document.getElementById("mg-tmpl-video-bitrate").value) || 2000,
-                gop: parseInt(document.getElementById("mg-tmpl-video-gop").value) || 60
-            };
-        }
-        
-        // Audio transcoding
-        const audioEnabled = document.getElementById("mg-tmpl-audio-enabled").checked;
-        if (audioEnabled) {
-            body.audio = {
-                codec: document.getElementById("mg-tmpl-audio-codec").value || "opus",
-                sampleRate: parseInt(document.getElementById("mg-tmpl-audio-sample-rate").value) || 48000,
-                channels: parseInt(document.getElementById("mg-tmpl-audio-channels").value) || 2,
-                bitrate: parseInt(document.getElementById("mg-tmpl-audio-bitrate").value) || 128
-            };
-        }
-        
-        // Jitter buffer
-        const jitterEnabled = document.getElementById("mg-tmpl-jitter-enabled").checked;
-        if (jitterEnabled) {
-            body.jitterBuffer = {
-                minDelay: parseInt(document.getElementById("mg-tmpl-jitter-min").value) || 0,
-                maxDelay: parseInt(document.getElementById("mg-tmpl-jitter-max").value) || 800
-            };
-        }
-        
-        showJSONModal('Media Gateway Create Template JSON', body);
+        const { body, errors } = buildMediaGatewayTemplateBody();
+        if (errors.length) showPopup(`Note: ${errors.join("; ")}`);
+        showJSONModal('Media Gateway Create/Reset Template JSON (PUT)', body);
     } catch (error) {
         showPopup(`Error showing JSON: ${error.message}`);
     }
 }
 
 function copyMGUpdateTemplateJSON() {
-    // Same as create for templates
-    copyMGCreateTemplateJSON();
+    try {
+        const { body, errors } = buildMediaGatewayTemplateBody();
+        if (errors.length) showPopup(`Note: ${errors.join("; ")}`);
+        showJSONModal('Media Gateway Update Template JSON (PATCH)', body);
+    } catch (error) {
+        showPopup(`Error showing JSON: ${error.message}`);
+    }
 }
 
 // Function to close JSON modal and restore body scroll

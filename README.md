@@ -53,6 +53,7 @@ media_services/
 │   └── functions/
 │       └── proxy.js      # Generic API proxy function
 ├── netlify.toml          # Netlify configuration
+├── server.js             # Optional local dev server (npm start)
 └── package.json          # Node.js dependencies
 ```
 
@@ -78,17 +79,19 @@ This application uses Netlify Functions to proxy API requests, avoiding CORS pre
 
 ### Local Development
 
-For local development, you can use Netlify CLI:
+Either use the Netlify CLI:
 
 ```bash
-# Install Netlify CLI
 npm install -g netlify-cli
-
-# Serve locally with Netlify Functions
-netlify dev
+netlify dev          # http://localhost:8888
 ```
 
-This will start a local server with the proxy functions available at `http://localhost:8888`.
+or the bundled Express server, which serves `frontend/` and runs the same proxy function at the same path (Node 18+):
+
+```bash
+npm install
+npm start            # http://localhost:8000 (override with PORT=...)
+```
 
 ## Setup
 
@@ -160,32 +163,40 @@ This will start a local server with the proxy functions available at `http://loc
 
 ## API Endpoints Used
 
-Most Media Pull, Media Push, and Media Gateway calls use `https://api.agora.io/v1/projects/{appid}/` (with optional region prefix). Cloud Transcoding uses **`https://api.sd-rtn.com`** — see that section below.
+Paths below are relative to `https://api.agora.io` unless noted. `{region}` is `na`, `eu`, `ap` or `cn`. Reference: https://docs.agora.io/en/api-reference/api-ref/
 
 ### Media Pull
-- `POST /v1/projects/{appid}/cloud-player/players` - Create Cloud Player
-- `GET /v1/projects/{appid}/cloud-player/players` - List Cloud Players
-- `DELETE /v1/projects/{appid}/cloud-player/players/{playerId}` - Delete Cloud Player
+- `POST /{region}/v1/projects/{appid}/cloud-player/players` - Create cloud player
+- `GET /v1/projects/{appid}/cloud-player/players` - List cloud players (follows `nextPageToken`)
+- `PATCH /{region}/v1/projects/{appid}/cloud-player/players/{playerId}?sequence=` - Update (stream URL, volume, pause, seek)
+- `DELETE /{region}/v1/projects/{appid}/cloud-player/players/{playerId}` - Delete cloud player
+
+Update and delete go to the region the player was created in. The app remembers that region, and a per-player `sequence`, in `localStorage`.
 
 ### Media Push
-- `POST /v1/projects/{appid}/rtmp-converters` - Create Converter
-- `GET /v1/projects/{appid}/rtmp-converters` - List Converters
-- `PATCH /v1/projects/{appid}/rtmp-converters/{converterId}` - Update Converter
-- `DELETE /v1/projects/{appid}/rtmp-converters/{converterId}` - Delete Converter
+- `POST /{region}/v1/projects/{appid}/rtmp-converters[?regionHintIp=]` - Create converter
+- `GET /v1/projects/{appid}/rtmp-converters` and `GET /v1/projects/{appid}/channels/{channel}/rtmp-converters` - List (follows `cursor`)
+- `GET /{region}/v1/projects/{appid}/rtmp-converters/{converterId}` - Query converter
+- `PATCH /{region}/v1/projects/{appid}/rtmp-converters/{converterId}?sequence=` - Update converter (with vertical layout, only `rtmpUrl`)
+- `DELETE /{region}/v1/projects/{appid}/rtmp-converters/{converterId}` - Delete converter
 
 ### Media Gateway
-- `PUT /v1/projects/{appid}/rtls/ingress/streamkeys` - Create Streaming Key
-- `GET /v1/projects/{appid}/rtls/ingress/streamkeys` - List Streaming Keys
-- `DELETE /v1/projects/{appid}/rtls/ingress/streamkeys/{streamKey}` - Delete Streaming Key
+- `POST /{region}/v1/projects/{appid}/rtls/ingress/streamkeys` - Create streaming key
+- `GET` / `DELETE /{region}/v1/projects/{appid}/rtls/ingress/streamkeys/{streamKey}` - Query / delete streaming key
+- `PUT` / `PATCH` / `DELETE /{region}/v1/projects/{appid}/rtls/ingress/stream-templates/{templateId}` - Create-reset / update / delete flow configuration template
+- `PUT /{region}/v1/projects/{appid}/rtls/ingress/appconfig` - Set global template (`settings.defaultStreamTemplate`)
+- `GET /{region}/v1/projects/{appid}/rtls/ingress/online-streams[?channel=]` - List online streams
+- `GET` / `DELETE /{region}/v1/projects/{appid}/rtls/ingress/online-streams/{sid}` - Query / force-disconnect a stream
+- `POST https://api.sd-rtn.com/{region}/v1/projects/{appid}/rtls/ingress/online-streams/{sid}/mute` - Mute or unmute (`settings.audioMuted` / `settings.videoMuted`)
 
-### Cloud Transcoding (RTSC API on `api.sd-rtn.com`)
+### Cloud Transcoding (on `https://api.sd-rtn.com`)
 - `POST /v1/projects/{appid}/rtsc/cloud-transcoder/builderTokens` - Acquire builder token
 - `POST /v1/projects/{appid}/rtsc/cloud-transcoder/tasks?builderToken=` - Create transcoding task
 - `GET /v1/projects/{appid}/rtsc/cloud-transcoder/tasks/{taskId}?builderToken=` - Query task by ID
-- `PATCH /v1/projects/{appid}/rtsc/cloud-transcoder/tasks/{taskId}?builderToken=&sequenceId=&updateMask=` - Update task
-- `DELETE /v1/projects/{appid}/rtsc/cloud-transcoder/tasks/{taskId}?builderToken=` - Destroy task
-- `POST /v1/projects/{appid}/rtls/abr/config/codecs/{codecId}` - Create or update transcoding template
-- `GET /v1/projects/{appid}/rtls/abr/config/codecs` - Query transcoding templates
+- `PATCH /v1/projects/{appid}/rtsc/cloud-transcoder/tasks/{taskId}?builderToken=&sequenceId=&updateMask=services.cloudTranscoder.config` - Update task. `sequenceId` starts at 1 and must increase; Query syncs it from the server.
+- `DELETE /v1/projects/{appid}/rtsc/cloud-transcoder/tasks/{taskId}?builderToken=` - Destroy task. A 206 response means it is still processing.
+- `POST /v1/projects/{appid}/rtls/abr/config/codecs/{codecId}` - Create or update ABR transcoding template (not in Agora's public docs)
+- `GET /v1/projects/{appid}/rtls/abr/config/codecs` - Query ABR transcoding templates (not in Agora's public docs)
 
 ## Video Player
 
