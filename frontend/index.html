@@ -283,7 +283,7 @@
                     <div class="space-y-4">
                         <input id="mp-url" type="text" placeholder="Video URL (default AWS URL)" value="https://dev-generic.s3.us-east-2.amazonaws.com/TEST/0113e48fba4b84269590d88eecbb130c_TEST_0.mp4" data-tooltip="The URL of the video source stream to pull and play in the RTC channel" />
                         <input id="mp-channel" type="text" placeholder="Channel Name" value="testChannel" data-tooltip="The Agora RTC channel name where the video stream will be published" />
-                        <input id="mp-uid" type="text" placeholder="UID" value="666" data-tooltip="The UID of the cloud player in the RTC channel. Must be unique in the channel" />
+                        <input id="mp-uid" type="text" placeholder="UID (0 = auto-assign)" value="666" data-tooltip="The UID of the cloud player in the RTC channel. Must be unique in the channel. Use 0 to let Agora assign one, or a non-numeric string to join with a user account" />
                         <div class="flex gap-2">
                             <input id="mp-token" type="text" placeholder="Token (optional)" class="flex-1" data-tooltip="Token for authentication to join the RTC channel. Required for secure channels. Set uid to the player UID when generating the token" />
                             <button onclick="generateToken('mp')" class="modern-btn modern-btn-secondary" data-tooltip="Generate an RTC token for the Media Pull player using the configured UID">Generate</button>
@@ -300,7 +300,7 @@
                             </div>
                             <button onclick="listMediaPulls()" class="modern-btn modern-btn-primary" data-tooltip="List all active Media Pull players in your project">List Media Pulls</button>
                             <div class="flex gap-2">
-                                <button onclick="updateMediaPull()" class="modern-btn modern-btn-warning flex-1" data-tooltip="Update an existing Media Pull player. You can change the volume, seek position, and pause state. The Player ID must be set first.">Update Media Pull</button>
+                                <button onclick="updateMediaPull()" class="modern-btn modern-btn-warning flex-1" data-tooltip="Update an existing Media Pull player. You can change the volume, seek position, pause state, and (if edited) the stream URL. Updates are sent to the region the player was created in. The Player ID must be set first.">Update Media Pull</button>
                                 <button onclick="copyMPUpdateJSON()" class="modern-btn modern-btn-warning modern-btn-icon" data-tooltip="Copy the Update Media Pull JSON request body to clipboard">
                                     <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 16h8M8 12h8m-8-4h8m2 8V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2h8a2 2 0 002-2z"></path>
@@ -374,11 +374,7 @@
                         
                         <input id="mps-name" type="text" placeholder="Converter Name (optional)" title="The name of the Converter. Maximum 64 characters. Used to manage multiple converters. If empty, multiple converters can be created but they cannot have the same name" />
                         <input id="mps-channel" type="text" placeholder="Channel Name" value="testChannel" title="The Agora RTC channel name where the stream is published" />
-                        <input id="mps-uid" type="text" placeholder="UID" value="444" title="The UID of the user in the RTC channel. Must be unique in the channel" />
-                        <div class="flex gap-2">
-                            <input id="mps-token" type="text" placeholder="Token (optional)" class="flex-1" title="Token for authentication to join the RTC channel. Required for secure channels" />
-                            <button onclick="generateToken('mps')" class="modern-btn modern-btn-secondary" title="Generate Token">Generate</button>
-                        </div>
+                        <input id="mps-uid" type="text" placeholder="UID" value="444" title="The UID of the publisher in the RTC channel whose stream is pushed (raw mode) or laid out on the canvas (transcoded mode). Must be a number" />
                         
                         <label title="The destination platform where the stream will be pushed">Push Destination:</label>
                         <select id="mps-destination" title="The destination platform where the stream will be pushed">
@@ -391,11 +387,11 @@
                             <input id="mps-custom-key" type="text" placeholder="Stream Key" title="The stream key for custom destination" />
                         </div>
                         <div id="mps-facebook-config" class="space-y-2">
-                            <input id="mps-fb-url" type="text" placeholder="Facebook RTMP URL" value="rtmp://live-api-s.facebook.com:80/rtmp/" title="The Facebook RTMP URL (without stream key)" />
+                            <input id="mps-fb-url" type="text" placeholder="Facebook RTMP URL" value="rtmp://live-api-s.facebook.com:80/rtmp" title="The Facebook RTMP URL (without stream key)" />
                             <input id="mps-fb-key" type="text" placeholder="Facebook Stream Key" title="Your Facebook Live stream key" />
                         </div>
                         <div id="mps-youtube-config" class="hidden space-y-2">
-                            <input id="mps-yt-url" type="text" placeholder="YouTube RTMP URL" value="rtmp://a.rtmp.youtube.com/live2/" title="The YouTube RTMP URL (without stream key)" />
+                            <input id="mps-yt-url" type="text" placeholder="YouTube RTMP URL" value="rtmp://a.rtmp.youtube.com/live2" title="The YouTube RTMP URL (without stream key)" />
                             <input id="mps-yt-key" type="text" placeholder="YouTube Stream Key" title="Your YouTube Live stream key" />
                         </div>
                         
@@ -418,8 +414,8 @@
                             <div>
                                 <label class="text-sm text-gray-400" title="Video canvas dimensions and background color">Canvas:</label>
                                 <div class="grid grid-cols-3 gap-2">
-                                    <input id="mps-canvas-width" type="number" placeholder="Width" value="640" title="Canvas width in pixels" />
-                                    <input id="mps-canvas-height" type="number" placeholder="Height" value="360" title="Canvas height in pixels" />
+                                    <input id="mps-canvas-width" type="number" min="66" max="1920" placeholder="Width (66-1920)" value="640" title="Canvas width in pixels. Range: 66-1920" />
+                                    <input id="mps-canvas-height" type="number" min="66" max="1920" placeholder="Height (66-1920)" value="360" title="Canvas height in pixels. Range: 66-1920" />
                                     <input id="mps-canvas-color" type="text" placeholder="Color (hex, optional)" title="Canvas background color as hexadecimal RGB value (e.g., 0x000000 for black)" />
                                 </div>
                             </div>
@@ -449,16 +445,20 @@
                                         <option value="LC-AAC">LC-AAC</option>
                                         <option value="HE-AAC">HE-AAC</option>
                                     </select>
-                                    <input id="mps-audio-sample-rate" type="number" placeholder="Sample Rate" value="48000" title="Audio sample rate in Hz (e.g., 48000)" />
-                                    <input id="mps-audio-bitrate" type="number" placeholder="Bitrate" value="48" title="Audio bitrate in Kbps" />
-                                    <input id="mps-audio-channels" type="number" placeholder="Channels (1 or 2)" value="1" title="Number of audio channels: 1 (mono) or 2 (stereo)" />
+                                    <select id="mps-audio-sample-rate" title="Audio sample rate in Hz: 32000, 44100 or 48000">
+                                        <option value="48000" selected>48000 Hz</option>
+                                        <option value="44100">44100 Hz</option>
+                                        <option value="32000">32000 Hz</option>
+                                    </select>
+                                    <input id="mps-audio-bitrate" type="number" min="32" max="128" placeholder="Bitrate (32-128)" value="48" title="Audio bitrate in Kbps. Range: 32-128" />
+                                    <input id="mps-audio-channels" type="number" min="1" max="2" placeholder="Channels (1 or 2)" value="1" title="Number of audio channels: 1 (mono) or 2 (stereo)" />
                                 </div>
                                 <input id="mps-audio-stream-uids" type="text" placeholder="Audio Stream UIDs (comma-separated, optional)" class="mt-2" title="Comma-separated list of UIDs whose audio streams will be mixed. If empty, all users' audio in the channel will be mixed" />
                             </div>
                             
                             <div>
                                 <label class="text-sm text-gray-400" title="Default placeholder image displayed when a user stops publishing video">Placeholder Image URL (optional):</label>
-                                <input id="mps-placeholder-image" type="text" placeholder="Default placeholder image URL" title="Default placeholder image URL displayed when a user stops publishing video. Must be valid image URL with jpg or png suffix" />
+                                <input id="mps-placeholder-image" type="text" placeholder="Default placeholder image URL" title="Default placeholder image URL displayed when a user stops publishing video. Must be a valid image URL with a jpg, png or gif suffix" />
                             </div>
                             
                             <div id="mps-vertical-layout-options" class="hidden">
@@ -469,7 +469,9 @@
                                         <option value="fill">Fill</option>
                                         <option value="fit">Fit</option>
                                     </select>
-                                    <input id="mps-vertical-refresh" type="number" placeholder="Refresh Interval (seconds)" value="4" title="Interval in seconds to refresh the vertical layout" />
+                                </div>
+                                <p class="text-xs text-gray-500 mt-1">If Max Resolution UID is empty, the loudest speaker takes the large window and the layout refreshes every 3 seconds. With vertical layout, Update can only change the RTMP URL.</p>
+                                <div>
                                 </div>
                             </div>
                         </div>
@@ -561,11 +563,7 @@
                         <div id="mg-obs-profile-section" class="hidden"></div>
                         <div id="mg-obs-streaming-section" class="hidden"></div>
                         <input id="mg-channel" type="text" placeholder="Channel Name" value="testChannel" title="The Agora RTC channel name where the stream will be published" />
-                        <input id="mg-uid" type="text" placeholder="UID" value="333" title="The UID of the stream in the RTC channel. Must be unique in the channel" />
-                        <div class="flex gap-2">
-                            <input id="mg-token" type="text" placeholder="Token (optional)" class="flex-1" title="Token for authentication to join the RTC channel. Required for secure channels" />
-                            <button onclick="generateToken('mg')" class="modern-btn modern-btn-secondary" title="Generate Token">Generate</button>
-                        </div>
+                        <input id="mg-uid" type="text" placeholder="UID" value="333" title="The UID (sent as a string) the ingested stream uses in the RTC channel. Must be unique in the channel" />
                         <div>
                             <label class="text-sm text-gray-400" title="Time in seconds after which the stream key expires. 0 means the stream key never expires">Expires After (seconds, 0 = never expire):</label>
                             <input id="mg-expires-after" type="number" placeholder="0" value="0" min="0" title="Time in seconds after which the stream key expires. 0 means the stream key never expires" />
@@ -595,59 +593,68 @@
                             <!-- Video Transcoding Settings -->
                             <div class="modern-panel">
                                 <label class="flex items-center gap-2 mb-2">
-                                    <input type="checkbox" id="mg-tmpl-video-enabled" checked title="Enable video transcoding for this template" />
-                                    <span class="font-semibold" title="Enable video transcoding for this template">Video Transcoding</span>
+                                    <input type="checkbox" id="mg-tmpl-video-enabled" checked title="Enable video transcoding for this template. Enabling video also transcodes audio" />
+                                    <span class="font-semibold" title="Enable video transcoding for this template. Enabling video also transcodes audio">Video Transcoding</span>
                                 </label>
                                 <div id="mg-tmpl-video-settings" class="space-y-2 ml-6">
-                                    <label class="text-sm text-gray-400" title="Video codec to use for transcoding">Video Codec:</label>
-                                    <select id="mg-tmpl-video-codec" title="Video codec to use for transcoding">
-                                        <option value="H.264">H.264</option>
-                                        <option value="H.265">H.265</option>
-                                        <option value="VP8">VP8</option>
-                                        <option value="VP9">VP9</option>
-                                    </select>
                                     <div class="grid grid-cols-2 gap-2">
-                                        <input id="mg-tmpl-video-width" type="number" placeholder="Width" value="1280" min="1" title="Video width in pixels" />
-                                        <input id="mg-tmpl-video-height" type="number" placeholder="Height" value="720" min="1" title="Video height in pixels" />
-                                        <input id="mg-tmpl-video-fps" type="number" placeholder="FPS" value="24" min="1" max="60" title="Frame rate in frames per second. Range: 1-60" />
-                                        <input id="mg-tmpl-video-bitrate" type="number" placeholder="Bitrate (kbps)" value="2200" min="1" title="Video bitrate in kilobits per second" />
+                                        <div>
+                                            <label class="text-sm text-gray-400" title="Video codec to use for transcoding">Video Codec:</label>
+                                            <select id="mg-tmpl-video-codec" title="Video codec to use for transcoding. Allowed: H.264, VP8, AV1">
+                                                <option value="H.264">H.264</option>
+                                                <option value="VP8">VP8</option>
+                                                <option value="AV1">AV1</option>
+                                            </select>
+                                        </div>
+                                        <div>
+                                            <label class="text-sm text-gray-400" title="force: always transcode. adaptive: transcode only when the source has B-frames">Mode:</label>
+                                            <select id="mg-tmpl-video-mode" title="force: always transcode. adaptive: transcode only when the source has B-frames">
+                                                <option value="force">force (default)</option>
+                                                <option value="adaptive">adaptive</option>
+                                            </select>
+                                        </div>
                                     </div>
-                                    <label class="text-sm text-gray-400 mt-2" title="Optional simulcast stream settings for lower resolution/bitrate stream">Simulcast Stream (optional):</label>
                                     <div class="grid grid-cols-2 gap-2">
-                                        <input id="mg-tmpl-video-sim-width" type="number" placeholder="Sim Width" value="960" min="1" title="Simulcast stream width in pixels" />
-                                        <input id="mg-tmpl-video-sim-height" type="number" placeholder="Sim Height" value="540" min="1" title="Simulcast stream height in pixels" />
-                                        <input id="mg-tmpl-video-sim-fps" type="number" placeholder="Sim FPS" value="24" min="1" max="60" title="Simulcast stream frame rate in fps. Range: 1-60" />
-                                        <input id="mg-tmpl-video-sim-bitrate" type="number" placeholder="Sim Bitrate (kbps)" value="1670" min="1" title="Simulcast stream bitrate in kilobits per second" />
+                                        <input id="mg-tmpl-video-width" type="number" placeholder="Width (0 = source)" value="1280" min="0" max="3840" title="Video width in pixels. Range: 0-3840. 0 = use source width" />
+                                        <input id="mg-tmpl-video-height" type="number" placeholder="Height (0 = source)" value="720" min="0" max="3840" title="Video height in pixels. Range: 0-3840. 0 = use source height" />
+                                        <input id="mg-tmpl-video-fps" type="number" placeholder="FPS (0 = source)" value="24" min="0" max="60" title="Frame rate. Range: 0-60. 0 = use source frame rate" />
+                                        <input id="mg-tmpl-video-bitrate" type="number" placeholder="Bitrate (kbps, empty = source)" value="2200" min="0" max="20000" title="Video bitrate in Kbps. Range: 0-20000. Empty = source bitrate; 0 = Agora chooses from resolution and fps" />
                                     </div>
+                                    <label class="text-sm text-gray-400 mt-2" title="Optional low-quality simulcast stream. Leave width and height empty to disable">Simulcast Stream (optional, leave empty to disable):</label>
+                                    <div class="grid grid-cols-2 gap-2">
+                                        <input id="mg-tmpl-video-sim-width" type="number" placeholder="Sim Width" value="960" min="0" max="3840" title="Simulcast width. Must be less than the main width. 0 = main width / 2" />
+                                        <input id="mg-tmpl-video-sim-height" type="number" placeholder="Sim Height" value="540" min="0" max="3840" title="Simulcast height. Must be less than the main height. 0 = main height / 2" />
+                                        <input id="mg-tmpl-video-sim-fps" type="number" placeholder="Sim FPS" value="24" min="0" max="60" title="Simulcast frame rate. Range: 0-60. Must not exceed the main fps" />
+                                        <input id="mg-tmpl-video-sim-bitrate" type="number" placeholder="Sim Bitrate (kbps)" value="1670" min="0" title="Simulcast bitrate in Kbps. Must not exceed the main bitrate. 0 = Agora chooses" />
+                                    </div>
+                                    <label class="flex items-center gap-2 text-sm mt-2">
+                                        <input type="checkbox" id="mg-tmpl-super-resolution" title="Enable super resolution (advancedOptions.superResolution)" />
+                                        <span>Super Resolution</span>
+                                        <input id="mg-tmpl-super-resolution-alpha" type="number" placeholder="Alpha blending (1-256)" value="128" min="1" max="256" class="flex-1" title="Super resolution alphaBlending. Range: 1-256. Default: 128. Higher = stronger effect" />
+                                    </label>
                                 </div>
                             </div>
                             
                             <!-- Audio Transcoding Settings -->
                             <div class="modern-panel">
                                 <label class="flex items-center gap-2 mb-2">
-                                    <input type="checkbox" id="mg-tmpl-audio-enabled" title="Enable audio transcoding for this template" />
+                                    <input type="checkbox" id="mg-tmpl-audio-enabled" title="Enable audio transcoding for this template. Audio is always transcoded when video transcoding is on" />
                                     <span class="font-semibold" title="Enable audio transcoding for this template">Audio Transcoding</span>
                                 </label>
                                 <div id="mg-tmpl-audio-settings" class="space-y-2 ml-6">
-                                    <label class="text-sm text-gray-400" title="Audio profile defining sample rate, channels, and bitrate">Audio Profile:</label>
-                                    <select id="mg-tmpl-audio-profile" title="Audio profile defining sample rate, channels, and bitrate">
-                                        <option value="0">0 - 8kHz sampling, mono, 18 kbps</option>
-                                        <option value="1">1 - 16kHz sampling, mono, 24 kbps</option>
-                                        <option value="2">2 - 48kHz sampling, mono, 48 kbps</option>
-                                        <option value="3" selected>3 - 48kHz sampling, stereo, 64 kbps</option>
-                                        <option value="4">4 - 48kHz sampling, stereo, 96 kbps</option>
-                                        <option value="5">5 - 48kHz sampling, stereo, 128 kbps</option>
+                                    <label class="text-sm text-gray-400" title="Audio profile. Agora documents profile 0; for other profiles contact Agora support">Audio Profile:</label>
+                                    <select id="mg-tmpl-audio-profile" title="Audio profile. Agora documents profile 0; for other profiles contact Agora support">
+                                        <option value="0" selected>0 - 48 kHz, music, mono, up to 64 Kbps (default)</option>
+                                        <option value="3">3 - as used in Agora's request example (contact Agora support for details)</option>
                                     </select>
+                                    <input id="mg-tmpl-audio-bitrate" type="number" placeholder="Audio bitrate (Kbps, optional, 16-320)" min="16" max="320" title="Audio bitrate in Kbps. Range: 16-320. Empty = determined by profile. 128 recommended for music" />
                                 </div>
                             </div>
                             
                             <!-- Jitter Buffer Settings -->
                             <div class="modern-panel">
-                                <label class="font-semibold mb-2 block" title="Jitter buffer settings to handle network delay and packet loss">Jitter Buffer</label>
-                                <div class="grid grid-cols-2 gap-2">
-                                    <input id="mg-tmpl-jitter-size" type="number" placeholder="Size (ms)" value="500" min="0" max="2000" title="Jitter buffer size in milliseconds. Range: 0-2000" />
-                                    <input id="mg-tmpl-jitter-max" type="number" placeholder="Max Size (ms)" value="800" min="0" max="2000" title="Maximum jitter buffer size in milliseconds. Range: 0-2000" />
-                                </div>
+                                <label class="font-semibold mb-2 block" title="Jitter buffer settings. Applies whether or not transcoding is enabled">Jitter Buffer</label>
+                                <input id="mg-tmpl-jitter-size" type="number" placeholder="Size (ms, default 0)" value="0" min="0" title="Maximum jitter buffer length in milliseconds. Default: 0. Adds to end-to-end delay" />
                             </div>
                             
                             <div class="grid grid-cols-2 gap-2">
@@ -673,23 +680,24 @@
                         </div>
                         <h3 class="text-lg font-semibold mt-4 mb-2" title="Operations for managing active streaming sessions">Streaming Operations</h3>
                         <div class="space-y-2">
-                            <input id="mg-stream-id" type="text" placeholder="Stream ID (for query/operations)" title="The stream ID for querying information or performing operations on a specific stream" />
+                            <input id="mg-stream-channel" type="text" placeholder="Channel filter for list (optional)" title="Optional: only list online streams in this channel" />
+                            <input id="mg-stream-id" type="text" placeholder="Stream session ID (sid)" title="The streaming session ID (sid) from Query Streaming List, used for info, disconnect and mute" />
                             <div class="grid grid-cols-2 gap-2">
-                            <button onclick="queryStreamingList()" class="modern-btn modern-btn-primary" title="Query the list of all active streaming sessions">Query Streaming List</button>
-                            <button onclick="queryStreamingInformation()" class="modern-btn modern-btn-primary" title="Query detailed information about a specific stream by Stream ID">Query Streaming Info</button>
-                            <button onclick="forceDisconnectStream()" class="modern-btn modern-btn-danger" title="Force disconnect a specific stream by Stream ID">Force Disconnect</button>
+                            <button onclick="queryStreamingList()" class="modern-btn modern-btn-primary" title="List online streams (optionally filtered by channel)">Query Streaming List</button>
+                            <button onclick="queryStreamingInformation()" class="modern-btn modern-btn-primary" title="Query detailed information about a specific stream by sid">Query Streaming Info</button>
+                            <button onclick="forceDisconnectStream()" class="modern-btn modern-btn-danger" title="Force disconnect a stream by sid. This does not delete the stream key: delete the key first to prevent the encoder from reconnecting">Force Disconnect</button>
                             </div>
                             <div class="modern-panel">
-                                <label class="font-semibold mb-2 block" title="Mute or unmute audio/video for a specific stream">Mute/Unmute Options</label>
+                                <label class="font-semibold mb-2 block" title="Checked = muted, unchecked = unmuted. Both values are always sent">Mute State (checked = muted)</label>
                                 <label class="flex items-center gap-2 text-sm">
-                                    <input type="checkbox" id="mg-mute-audio" checked title="Mute the audio stream" />
-                                    <span title="Mute the audio stream">Mute Audio</span>
+                                    <input type="checkbox" id="mg-mute-audio" title="Checked: mute audio. Unchecked: unmute audio" />
+                                    <span title="Checked: mute audio. Unchecked: unmute audio">Audio muted</span>
                                 </label>
                                 <label class="flex items-center gap-2 text-sm">
-                                    <input type="checkbox" id="mg-mute-video" title="Mute the video stream" />
-                                    <span title="Mute the video stream">Mute Video</span>
+                                    <input type="checkbox" id="mg-mute-video" title="Checked: mute video. Unchecked: unmute video" />
+                                    <span title="Checked: mute video. Unchecked: unmute video">Video muted</span>
                                 </label>
-                                <button onclick="muteUnmuteStream()" class="modern-btn modern-btn-warning mt-2 w-full" title="Apply mute/unmute settings to the stream specified by Stream ID">Apply Mute/Unmute</button>
+                                <button onclick="muteUnmuteStream()" class="modern-btn modern-btn-warning mt-2 w-full" title="Apply the audio/video mute state to the stream specified by sid">Apply Mute State</button>
                             </div>
                         </div>
                     </div>
@@ -778,10 +786,10 @@
                         
                         <h3 class="text-lg font-semibold mt-4">Canvas Settings</h3>
                         <div class="grid grid-cols-2 gap-2">
-                            <input id="ct-canvas-width" type="number" placeholder="Canvas Width" value="1280" min="120" max="3840" title="The width of the canvas in pixels. Range: 120-3840" />
-                            <input id="ct-canvas-height" type="number" placeholder="Canvas Height" value="720" min="120" max="3840" title="The height of the canvas in pixels. Range: 120-3840" />
+                            <input id="ct-canvas-width" type="number" placeholder="Canvas Width" value="1280" min="120" max="1920" title="The width of the canvas in pixels. Range: 120-1920" />
+                            <input id="ct-canvas-height" type="number" placeholder="Canvas Height" value="720" min="120" max="1920" title="The height of the canvas in pixels. Range: 120-1920" />
                         </div>
-                        <input id="ct-canvas-color" type="text" placeholder="Canvas Color (decimal RGB, e.g., 0 for black)" value="0" title="Background color of the canvas as a decimal RGB value. Range: 0-16777215. Example: 0 = black, 16777215 = white" />
+                        <input id="ct-canvas-color" type="text" placeholder="Canvas Color (decimal, #RRGGBB or 0xRRGGBB; 0 = black)" value="0" title="Background color of the canvas as a decimal RGB value. Range: 0-16777215. Example: 0 = black, 16777215 = white" />
                         <input id="ct-canvas-bg-image" type="text" placeholder="Canvas Background Image URL (optional)" title="URL of the canvas background image. Must be a valid image URL with jpg or png suffix" />
                         <label class="text-sm text-gray-400">Canvas Fill Mode:</label>
                         <select id="ct-canvas-fill-mode" title="Fill mode for the canvas background image. FILL: Scale and crop in center maintaining aspect ratio. FIT: Scale to fill display maintaining aspect ratio">
